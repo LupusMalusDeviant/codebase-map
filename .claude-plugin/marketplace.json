@@ -1,0 +1,13 @@
+{
+  "name": "codebase-map",
+  "owner": {
+    "name": "Lupus Malus Deviant"
+  },
+  "plugins": [
+    {
+      "name": "codebase-map",
+      "source": "./"
+    }
+  ],
+  "description": "Codebase Map: feature-level codebase blueprints with a live map inside Claude Code."
+}
