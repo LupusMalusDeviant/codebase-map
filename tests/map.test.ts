@@ -3,7 +3,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 // Windows makes /w X:\w: compare paths without drive and backslashes
 const norm = (p: unknown) => String(p).split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
 
-const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>) => {
+const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>, locked: string[] = [], blind: string[] = []) => {
   mock.clock(on)
   mock.store(on)
   const held = new Map<string, unknown>()
@@ -21,8 +21,10 @@ const boot = async ($: any, on: any, files: Record<string, string>, writes: Reco
   on('ui.open', () => ({ value: { isPlaced: false } }))
   on('session.cwd', () => ({ value: '/w' }))
   on('session.root', () => ({ value: '/w' }))
-  on('fs.exists', (_$: any, e: any) => ({ value: norm(e.path) in files }))
-  on('fs.read', (_$: any, e: any) => (norm(e.path) in files ? { value: files[norm(e.path)] } : { deny: 'none' }))
+  // blind: even the question whether it is there fails
+  on('fs.exists', (_$: any, e: any) => (blind.includes(norm(e.path)) ? { deny: 'none' } : { value: norm(e.path) in files }))
+  // locked: there, but reading is refused
+  on('fs.read', (_$: any, e: any) => (norm(e.path) in files && !locked.includes(norm(e.path)) ? { value: files[norm(e.path)] } : { deny: 'none' }))
   on('fs.write', (_$: any, e: any) => {
     files[norm(e.path)] = e.text
     return { value: undefined }
@@ -38,6 +40,8 @@ const boot = async ($: any, on: any, files: Record<string, string>, writes: Reco
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/w' })
   return held
 }
+
+const EMPTY_EDGES = JSON.stringify({ schema: 1, generator: 'edges.mjs 0.5.0', commit: null, isDirty: false, lang: 'en', features: [], edges: [], unassigned: [], doubled: [] })
 
 describe('Codebase Map', () => {
   // Every state write redraws the pane, and the desktop then reloads the graph's frame: a flash.
@@ -59,6 +63,98 @@ describe('Codebase Map', () => {
     await $.tool.call({ tool: 'Bash', command: 'ls' })
     await $.turn.complete({ turnId: 't2', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' })
     expect(writes.map).toBeGreaterThan(first)
+  })
+
+  test('edges.json beside the INDEX is read: the map names it as its source', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n| Beta | second | [beta.md](./beta.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+      '/w/docs/blueprints/beta.md': '# Beta\n',
+      '/w/docs/blueprints/edges.json': JSON.stringify({
+        schema: 1,
+        generator: 'edges.mjs 0.5.0',
+        commit: null,
+        isDirty: false,
+        lang: 'en',
+        features: [],
+        edges: [{ from: 'alpha', to: 'beta', kinds: ['build'], via: [], proof: 'package.json' }],
+        unassigned: [],
+        doubled: [],
+      }),
+    }
+    const held = await boot($, on, files, {})
+    const map = held.get('map') as any
+    expect(map.source).toBe('json')
+    expect(map.features.map((f: any) => f.slug)).toEqual(['alpha', 'beta'])
+    expect(map.features[0].deps).toEqual(['beta'])
+    expect(map.edges).toEqual([{ from: 'alpha', to: 'beta', kinds: ['build'], via: [], proof: 'package.json', isVerified: true }])
+  })
+
+  test('an edges.json that is there but cannot be read is named: the map does not pretend it was never written', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+      '/w/docs/blueprints/edges.json': EMPTY_EDGES,
+    }
+    const held = await boot($, on, files, {}, ['/w/docs/blueprints/edges.json'])
+    const map = held.get('map') as any
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe('unreadable')
+  })
+
+  test('when even the question "is it there" fails, the file counts as unreadable, not as missing', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const path = '/w/docs/blueprints/edges.json'
+    const held = await boot($, on, files, {}, [path], [path])
+    expect((held.get('map') as any).note).toBe('unreadable')
+  })
+
+  test('… also when a read after the failed question would have worked', async ($: any, on: any) => {
+    const path = '/w/docs/blueprints/edges.json'
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+      [path]: EMPTY_EDGES,
+    }
+    const held = await boot($, on, files, {}, [], [path])
+    const map = held.get('map') as any
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe('unreadable')
+  })
+
+  test('a blueprint without edges.json has nothing to name', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const held = await boot($, on, files, {})
+    const map = held.get('map') as any
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe(null)
+  })
+
+  test('map.html beside the INDEX is noticed; /codebase-map share prepares a prompt the mapper hint recognises', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    let filled = ''
+    on('prompt.fill', (_$: any, e: any) => {
+      filled = e.text
+      return { isFilled: true }
+    })
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any).hasPage).toBe(false)
+    files['/w/docs/blueprints/map.html'] = '<!doctype html>'
+    await $.tool.call({ tool: 'Bash', command: 'ls' })
+    await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' })
+    expect((held.get('map') as any).hasPage).toBe(true)
+    await $.command.run({ command: 'codebase-map', args: 'share' })
+    expect(filled).toMatch(/blueprint/i)
+    expect(filled).toMatch(/artefakt|artifact/i)
   })
 
   test('/codebase-map answers with its usage for an unknown argument', async ($: any, on: any) => {
