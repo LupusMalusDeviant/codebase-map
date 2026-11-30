@@ -2,7 +2,7 @@
 // Aufruf: node --test mapper/scripts/edges.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -393,6 +393,10 @@ describe('edges.mjs, the ways it must not fail', () => {
       // half a link is none
       '| Lager | Führt den Bestand | ](./lager.md) |',
       '| Lager | Führt den Bestand | (./lager.md) |',
+      // a target with spaces around it is none for the pane, so it is none here
+      '| Lager | Führt den Bestand | [lager.md]( ./lager.md ) |',
+      '| Lager | Führt den Bestand | [lager.md](./lager.md ) |',
+      '| Lager | Führt den Bestand | [lager.md]( ./lager.md) |',
       // the third cell has to end
       '| Lager | Führt den Bestand | [lager.md](./lager.md)',
       '| | Führt den Bestand | [lager.md](./lager.md) |',
@@ -516,7 +520,7 @@ describe('writeOutputs: all new or all as before', () => {
   before(() => { dir = mkdtempSync(join(tmpdir(), 'edges-write-')) })
   after(() => rmSync(dir, { recursive: true, force: true }))
   // das echte fs, nur das n-te Umbenennen scheitert
-  const real = { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+  const real = { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
   const failingAt = (...ns) => {
     let calls = 0
     return {
@@ -598,7 +602,7 @@ describe('writeOutputs, when putting back fails too', () => {
     writeFileSync(b, 'old b')
     let calls = 0
     const fs = {
-      closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync,
+      closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync,
       // 1: a is replaced. 2: b fails. 3: putting a back fails.
       renameSync: (from, to) => {
         calls++
@@ -621,7 +625,7 @@ describe('writeOutputs, when putting back fails too', () => {
 })
 
 describe('writeOutputs, when a helper file cannot be deleted', () => {
-  const real = { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+  const real = { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
   const setUp = () => {
     const dir = mkdtempSync(join(tmpdir(), 'edges-left-'))
     const a = join(dir, 'a.json'), b = join(dir, 'b.html')
@@ -686,6 +690,55 @@ describe('writeOutputs, when a helper file cannot be deleted', () => {
     assert.deepEqual(texts, ['old a', 'old b'])
     assert.match(message, /nicht aufgeräumt: .*b\.html\.[0-9a-f]{12}\.tmp/)
     assert.equal(names.length, 3)
+  })
+})
+
+describe('a target that is a symlink', () => {
+  test('writeOutputs refuses it before anything is staged, also when it leads nowhere and a rename would fail later', t => {
+    const dir = mkdtempSync(join(tmpdir(), 'edges-linked-'))
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    writeFileSync(b, 'old b')
+    try {
+      symlinkSync(join(dir, 'nowhere.json'), a)
+    } catch (error) {
+      rmSync(dir, { recursive: true })
+      t.skip(`no symlinks here (${error.code})`)
+      return
+    }
+    const fs = { closeSync, existsSync, lstatSync, openSync, readFileSync, unlinkSync, writeFileSync, renameSync: () => { throw new Error('EBUSY') } }
+    let message = ''
+    try { writeOutputs([[a, 'new a'], [b, 'new b']], fs) } catch (error) { message = error.message }
+    const names = readdirSync(dir).sort()
+    const isStillLink = lstatSync(a).isSymbolicLink()
+    const text = readFileSync(b, 'utf8')
+    rmSync(dir, { recursive: true })
+    assert.match(message, /Ziel ist ein Symlink/)
+    assert.equal(isStillLink, true)
+    assert.equal(text, 'old b')
+    assert.deepEqual(names, ['a.json', 'b.html'])
+  })
+
+  test('edges.mjs ends with 2 and leaves the link and map.html as they were', t => {
+    run('--html')
+    const page = readFileSync(mapPath())
+    const kept = readFileSync(edgesPath())
+    rmSync(edgesPath())
+    try {
+      symlinkSync(join(repo, 'docs/blueprints/nowhere.json'), edgesPath())
+    } catch (error) {
+      writeFileSync(edgesPath(), kept)
+      t.skip(`no symlinks here (${error.code})`)
+      return
+    }
+    const ran = run('--html')
+    const isStillLink = lstatSync(edgesPath()).isSymbolicLink()
+    const pageAfter = readFileSync(mapPath())
+    rmSync(edgesPath())
+    run('--html')
+    assert.equal(ran.status, 2)
+    assert.match(ran.stderr, /Ziel ist ein Symlink/)
+    assert.equal(isStillLink, true)
+    assert.ok(page.equals(pageAfter))
   })
 })
 

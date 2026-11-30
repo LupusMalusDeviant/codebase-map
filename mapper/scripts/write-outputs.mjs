@@ -1,9 +1,9 @@
 // Mehrere Ausgaben eines Laufs so schreiben, dass am Ende alle neu sind oder alle wie vorher.
 // Eigene Datei, damit sich das Scheitern mitten im Schreiben und Veröffentlichen prüfen lässt (fs wird hineingereicht).
 import { randomBytes } from 'node:crypto'
-import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 
-const REAL = { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+const REAL = { closeSync, existsSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
 // So oft wird das Löschen einer eigenen Hilfsdatei versucht (ein Virenscanner hält sie manchmal kurz fest).
 const TRIES = 3
 
@@ -40,6 +40,13 @@ export const writeOutputs = (outputs, fs = REAL) => {
       else left.push(path)
     }
     return left
+  }
+  // Ein Ziel, das ein Symlink ist (auch einer ins Leere), wird nicht ersetzt: existsSync folgt dem Link und
+  // hielte ihn für "nicht da", und beim Zurücksetzen ginge der Link verloren. Vor dem ersten Schreiben geprüft.
+  for (const [path] of outputs) {
+    let isLinked = false
+    try { isLinked = fs.lstatSync(path).isSymbolicLink() } catch {}
+    if (isLinked) throw new Error(`Ziel ist ein Symlink: ${path}`)
   }
   try {
     for (const [path, text] of outputs) {

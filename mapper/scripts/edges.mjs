@@ -79,7 +79,9 @@ for (let i = 0; i < featureLines.length; i++) {
   const row = cells.length >= 4 && cells[0].trim() !== '' ? cells : null
   // Ein ganzer Markdown-Link: [Text](Ziel). Nur ein Ziel "./<slug>.md" ist ein Feature.
   const target = row === null ? undefined : /\[[^\]]*\]\(([^)]*)\)/.exec(row[2])?.[1]
-  const slug = target === undefined ? undefined : /^\.\/(.*)\.md$/.exec(target.trim())?.[1]
+  // Das Ziel genau so, wie es dasteht, ohne Leerzeichen wegzunehmen: das Pane liest "( ./b.md )" nicht als
+  // Feature, also darf es hier auch keines werden.
+  const slug = target === undefined ? undefined : /^\.\/(.*)\.md$/.exec(target)?.[1]
   if (slug === undefined) {
     // Im Abschnitt "## Features" ist jede Tabellenzeile ein Feature und braucht ihren Link.
     // Ohne den Abschnitt wird der ganze INDEX durchsucht; dort gehören andere Zeilen zu anderen Tabellen.
@@ -423,9 +425,11 @@ const writeAll = outputs => {
   const below = relative(resolve(repo), blueprintDir)
   if (linkedPart(below.split(sep).join('/'), true) !== null) fail(`Der Blueprint-Ordner liegt hinter einem Symlink: ${blueprintDir}. Nichts geschrieben.`)
   for (const [path] of outputs) {
-    let isDir = false
-    try { isDir = lstatSync(path).isDirectory() } catch {}
+    let isDir = false, isLinked = false
+    try { const stat = lstatSync(path); isDir = stat.isDirectory(); isLinked = stat.isSymbolicLink() } catch {}
     if (isDir) fail(`Ziel ist ein Ordner, keine Datei: ${path}. Nichts geschrieben.`)
+    // Auch ein Symlink ins Leere: ersetzt würde der Link selbst, und zurücksetzen liesse er sich nicht.
+    if (isLinked) fail(`Ziel ist ein Symlink, keine Datei: ${path}. Nichts geschrieben.`)
   }
   try {
     const left = writeOutputs(outputs)
