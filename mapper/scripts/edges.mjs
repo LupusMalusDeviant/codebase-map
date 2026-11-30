@@ -4,12 +4,12 @@
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { dirname, join, resolve, sep } from 'node:path'
 
 import { codeOnly, langOf } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
 import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
-import { isWithinBy } from './within.mjs'
+import { isWithinBy, wayToRepo } from './within.mjs'
 import { writeOutputs } from './write-outputs.mjs'
 
 const GENERATOR = 'edges.mjs 0.5.0'
@@ -80,13 +80,22 @@ const warnings = []
 // dirname, nicht "alles vor dem letzten Trennzeichen": zu "/INDEX.md" gehört "/", nicht der leere Pfad, der beim
 // Schreiben der Ordner des Aufrufers wäre.
 const blueprintDir = dirname(indexPath)
-// Der Blueprint-Ordner relativ zum Repo, wie git Pfade schreibt; leer, wenn er das Repo selbst ist. Aus den Pfaden,
-// wie das Dateisystem sie schreibt: "--index DOCS/BLUEPRINTS/INDEX.md" meint unter Windows denselben Ordner, git
-// nennt seine Dateien aber "docs/blueprints/…".
-const blueprintRel = (() => {
-  try { return relative(realpathSync.native(resolve(repo)), realpathSync.native(blueprintDir)) } catch { return relative(resolve(repo), blueprintDir) }
-})().split(sep).join('/')
-const isBlueprintFile = path => (blueprintRel === '' ? !path.includes('/') : path === blueprintRel || path.startsWith(`${blueprintRel}/`))
+// Gehört eine Datei des Repos zum Blueprint-Ordner? Entschieden am Ordner der Datei, wie das Dateisystem ihn
+// schreibt, nicht am Text ihres Pfades: git kann "DOCS/blueprints/x.md" nennen, was auf der Platte unter
+// "docs/blueprints" liegt, und "--index DOCS/BLUEPRINTS/INDEX.md" meint unter Windows denselben Ordner.
+// Ist der Blueprint-Ordner das Repo selbst, gehören nur die Dateien direkt darin dazu; liegt er ausserhalb, keine.
+const realOrNull = path => { try { return realpathSync.native(path) } catch { return null } }
+const repoReal = realOrNull(resolve(repo))
+const blueprintReal = realOrNull(blueprintDir)
+const realDirs = new Map()
+const isBlueprintFile = path => {
+  if (blueprintReal === null) return false
+  const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
+  if (!realDirs.has(dir)) realDirs.set(dir, realOrNull(join(repo, dir)))
+  const real = realDirs.get(dir)
+  if (real === null) return false
+  return blueprintReal === repoReal ? real === blueprintReal : isWithin(blueprintReal, real)
+}
 
 const SOURCE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt)$/i
 const TEST = /(^|\/)(tests?|__tests__|spec|testing|mocks?|fakes?)\/|\.(test|spec)\.\w+$|_test\.go$|(^|\/)test_[^/]*\.py$|Tests?\.cs$|\.Tests?\//i
@@ -474,12 +483,11 @@ const writeAll = outputs => {
   if (!inside) fail(`Der Blueprint-Ordner liegt nicht im Repo: ${blueprintDir}. Nichts geschrieben.`)
   // Auch kein Symlink auf dem Weg dorthin: er könnte auf einen anderen Ordner des Repos zeigen,
   // und map.html landete dann auf einer gleichnamigen Datei der Anwendung.
-  const below = relative(resolve(repo), blueprintDir)
-  // Die Prüfung auf Symlinks geht den Weg vom Repo zum Ordner Teil für Teil ab. Lässt sich der Ordner nicht als
-  // Weg unterhalb des Repos schreiben (etwa "\\?\C:\…" gegen "c:\…"), gäbe es nichts abzugehen: dann wird nicht
-  // geschrieben, statt eine Prüfung zu bestehen, die nichts geprüft hat.
-  if (below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below)) fail(`Der Blueprint-Ordner lässt sich nicht als Pfad unter dem Repo schreiben: ${blueprintDir}. Nichts geschrieben.`)
-  if (linkedPart(below.split(sep).join('/'), true) !== null) fail(`Der Blueprint-Ordner liegt hinter einem Symlink: ${blueprintDir}. Nichts geschrieben.`)
+  // Geprüft wird der Ordner, in den wirklich geschrieben wird, von ihm aus nach oben bis zum Repo (within.mjs),
+  // nicht ein daraus errechneter Pfad "relativ zum Repo": der kann unter Windows einen anderen Ordner meinen.
+  const way = wayToRepo(blueprintDir, realpathSync.native(resolve(repo)), { lstatSync, realpath: realpathSync.native, dirname })
+  if (way === 'linked') fail(`Der Blueprint-Ordner liegt hinter einem Symlink: ${blueprintDir}. Nichts geschrieben.`)
+  if (way !== 'ok') fail(`Vom Blueprint-Ordner führt kein Weg nach oben zum Repo: ${blueprintDir}. Nichts geschrieben.`)
   for (const [path] of outputs) {
     let isDir = false, isLinked = false
     try { const stat = lstatSync(path); isDir = stat.isDirectory(); isLinked = stat.isSymbolicLink() } catch {}

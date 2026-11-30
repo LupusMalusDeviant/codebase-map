@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { codeOnly } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
 import { anchorsOf, renderPage } from './map-page.mjs'
-import { isWithinBy } from './within.mjs'
+import { isWithinBy, wayToRepo } from './within.mjs'
 import { writeOutputs } from './write-outputs.mjs'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'edges.mjs')
@@ -1071,6 +1071,35 @@ describe('the blueprint folder, wherever it lies and however it is named', () =>
     assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: KeptService/)
   })
 
+  test('Windows: a blueprint file git still lists under an old spelling of the folder is no evidence', t => {
+    if (process.platform !== 'win32') { t.skip('needs a file system that does not tell case apart'); return }
+    const { root } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'docs/blueprints/docs.md': '# docs\n\nUses `RemovedService`.\n',
+    })
+    writeFileSync(join(root, 'docs/blueprints/archive.md'), 'RemovedService was here.\n')
+    // the index names the file "DOCS/blueprints/archive.md", the disk has it under "docs"
+    execFileSync('git', ['-c', 'core.ignorecase=false', 'add', 'DOCS/blueprints/archive.md'], { cwd: root })
+    const listed = execFileSync('git', ['ls-files'], { cwd: root, encoding: 'utf8' })
+    if (!listed.includes('DOCS/blueprints/archive.md')) { t.skip('git did not keep the other spelling'); return }
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--check'], { encoding: 'utf8' })
+    assert.match(ran.stdout, /Bezeichner nicht im Code: RemovedService/)
+  })
+
+  test('--check: an index outside the repo makes no file of the repo a blueprint file', t => {
+    const { root } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'docs/blueprints/notes.md': 'KeptService is explained here.\n',
+    })
+    const outside = mkdtempSync(join(tmpdir(), 'edges-ext-'))
+    t.after(() => rmSync(outside, { recursive: true, force: true }))
+    mkdirSync(join(outside, 'docs/blueprints'), { recursive: true })
+    writeFileSync(join(outside, 'docs/blueprints/INDEX.md'), readFileSync(join(root, 'docs/blueprints/INDEX.md')))
+    writeFileSync(join(outside, 'docs/blueprints/docs.md'), '# docs\n\nUses `KeptService`.\n')
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', join(outside, 'docs/blueprints/INDEX.md'), '--check'], { encoding: 'utf8' })
+    assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: KeptService/)
+  })
+
   test('Windows: --index in another case names the same folder; its files are still no evidence', t => {
     if (process.platform !== 'win32') { t.skip('needs a file system that does not tell case apart'); return }
     const { root } = scratchRepo(t, ['docs'], {
@@ -1112,6 +1141,59 @@ describe('the blueprint folder, wherever it lies and however it is named', () =>
     const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', index, '--html'], { encoding: 'utf8' })
     assert.equal(ran.status, 0, ran.stderr)
     assert.ok(existsSync(join(root, 'docs/blueprints/edges.json')))
+  })
+})
+
+// A made-up file system: which folders are links and where they lead. Paths as on Windows, case kept apart,
+// as in a folder with case sensitivity switched on. This cannot be set up for real on a test machine.
+describe('the way from the blueprint folder up to the repo', () => {
+  const fake = links => {
+    const real = path => {
+      for (const [link, target] of Object.entries(links)) {
+        if (path === link) return real(target)
+        if (path.startsWith(`${link}\\`)) return real(target + path.slice(link.length))
+      }
+      return path
+    }
+    return {
+      realpath: real,
+      lstatSync: path => ({ isSymbolicLink: () => path in links }),
+      dirname: path => (/^[A-Za-z]:\\$/.test(path) ? path : path.includes('\\', 3) ? path.slice(0, path.lastIndexOf('\\')) : path.slice(0, 3)),
+    }
+  }
+  const ROOT = 'X:\\work\\repo'
+
+  test('ordinary folders below the repo, and the repo itself', () => {
+    assert.equal(wayToRepo('X:\\work\\repo\\docs\\blueprints', ROOT, fake({})), 'ok')
+    assert.equal(wayToRepo(ROOT, ROOT, fake({})), 'ok')
+  })
+
+  test('a link on the way is refused, also when it leads into the repo', () => {
+    const links = { 'X:\\work\\repo\\docs\\linked': 'X:\\work\\repo\\web' }
+    assert.equal(wayToRepo('X:\\work\\repo\\docs\\linked', ROOT, fake(links)), 'linked')
+    assert.equal(wayToRepo('X:\\work\\repo\\docs\\linked\\deep', ROOT, fake(links)), 'linked')
+  })
+
+  // the case the review named: a sibling "REPO" that is a junction into a subfolder of "repo"
+  test('a sibling that differs only in case and is a junction into the repo is refused', () => {
+    const links = { 'X:\\work\\REPO': 'X:\\work\\repo\\app' }
+    assert.equal(wayToRepo('X:\\work\\REPO\\docs\\blueprints', ROOT, fake(links)), 'linked')
+  })
+
+  test('a sibling that is an ordinary folder is outside; one that cannot be read is missing', () => {
+    assert.equal(wayToRepo('X:\\work\\REPO\\docs\\blueprints', ROOT, fake({})), 'outside')
+    const broken = { ...fake({}), realpath: () => { throw new Error('gone') } }
+    assert.equal(wayToRepo('X:\\work\\repo\\docs', ROOT, broken), 'missing')
+  })
+
+  test('another name for the repo itself ends the way: a link that leads exactly to it', () => {
+    const links = { 'X:\\alias': ROOT }
+    assert.equal(wayToRepo('X:\\alias\\docs\\blueprints', ROOT, fake(links)), 'ok')
+  })
+
+  test('a repo in the root of a drive', () => {
+    assert.equal(wayToRepo('X:\\docs\\blueprints', 'X:\\', fake({})), 'ok')
+    assert.equal(wayToRepo('Y:\\docs\\blueprints', 'X:\\', fake({})), 'outside')
   })
 })
 
