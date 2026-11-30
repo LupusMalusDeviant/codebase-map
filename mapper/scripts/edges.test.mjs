@@ -2,7 +2,7 @@
 // Aufruf: node --test mapper/scripts/edges.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
@@ -348,25 +348,84 @@ describe('edges.mjs, the ways it must not fail', () => {
     assert.equal(wrote, false)
   })
 
-  test('source files behind a linked folder are not read', t => {
+  // The folder is tracked, so git names the file whatever stands there now: only the check of the folders
+  // above a file keeps it from being read through the link.
+  test('a tracked file whose folder was replaced by a link is not read', t => {
     const outside = mkdtempSync(join(tmpdir(), 'edges-outside-'))
-    writeFileSync(join(outside, 'secret.ts'), 'export class OutsideSecret {}\n')
-    const link = join(repo, 'src/stock/extern')
-    try {
-      linkDir(outside, link)
-    } catch (error) {
+    writeFileSync(join(outside, 'trail.ts'), 'export class OutsideSecret {\n  note() {}\n}\n')
+    const audit = join(repo, 'src/audit')
+    const aside = join(repo, 'audit-aside')
+    renameSync(audit, aside)
+    const back = () => {
+      rmSync(audit, { recursive: true, force: true })
+      renameSync(aside, audit)
       rmSync(outside, { recursive: true })
+    }
+    try {
+      linkDir(outside, audit)
+    } catch (error) {
+      back()
       t.skip(`no symlinks here (${error.code})`)
       return
     }
+    assert.match(git('ls-files'), /src\/audit\/trail\.ts/)
+    assert.equal(readFileSync(join(audit, 'trail.ts'), 'utf8').includes('OutsideSecret'), true, 'the link leads outside')
     const ran = run('--write')
     const file = readEdges()
-    rmSync(link, { recursive: true })
-    rmSync(outside, { recursive: true })
+    back()
     run('--write')
     assert.equal(ran.status, 0, ran.stderr)
-    assert.equal(file.features[1].fileCount, 1)
-    assert.doesNotMatch(JSON.stringify(file), /secret\.ts|OutsideSecret/)
+    assert.equal(file.features[2].fileCount, 0)
+    assert.doesNotMatch(JSON.stringify(file) + ran.stdout, /OutsideSecret/)
+    // and the run says that it passed something over
+    assert.match(ran.stdout + ran.stderr, /Symlink\(s\) übergangen/)
+  })
+
+  test('a row of the feature table without a whole link ends the run with 2', () => {
+    const rows = ['| Lager | Führt den Bestand | [lager.md](./lager.md |', '| Lager | Führt den Bestand | lager.md |', '| Lager | Führt den Bestand |']
+    for (const row of rows) {
+      rmSync(edgesPath(), { force: true })
+      writeFileSync(index(), INDEX.replace('| Lager & "Bestand" | Führt den Bestand | [lager.md](./lager.md) |', row))
+      const ran = run('--write')
+      writeFileSync(index(), INDEX)
+      assert.equal(ran.status, 2, row)
+      assert.match(ran.stderr, /Ungültiger Link in der Feature-Tabelle/, row)
+      assert.equal(existsSync(edgesPath()), false, row)
+    }
+    run('--write')
+  })
+
+  test('staging an unchanged file changes nothing: the proof does not depend on the index of git', () => {
+    const extra = join(repo, 'src/order/zz.ts')
+    writeFileSync(extra, "import { StockShelf } from '../stock/shelf'\nexport const zz = (s: StockShelf) => s\n")
+    run('--write')
+    const untracked = readFileSync(edgesPath())
+    git('add', 'src/order/zz.ts')
+    run('--write')
+    const staged = readFileSync(edgesPath())
+    git('rm', '-q', '--cached', 'src/order/zz.ts')
+    rmSync(extra)
+    run('--write')
+    assert.ok(untracked.equals(staged))
+    assert.equal(JSON.parse(staged.toString('utf8')).edges[0].proof, 'src/order/place.ts:1')
+  })
+
+  test('a changed file named only ".ts" at the root makes isDirty true', () => {
+    const commit = message => git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', message)
+    writeFileSync(join(repo, '.ts'), 'export const root = 1\n')
+    git('add', '.ts')
+    commit('root file')
+    run('--write')
+    const clean = readEdges().isDirty
+    writeFileSync(join(repo, '.ts'), 'export const root = 2\n')
+    assert.match(git('status', '--porcelain'), /^ M \.ts/)
+    run('--write')
+    const dirty = readEdges().isDirty
+    git('rm', '-q', '-f', '.ts')
+    commit('root file gone')
+    run('--write')
+    assert.equal(clean, false)
+    assert.equal(dirty, true)
   })
 
   test('the output is whole on a pipe, also when it is larger than a pipe buffer', () => {
@@ -385,17 +444,28 @@ describe('writeOutputs: all new or all as before', () => {
   before(() => { dir = mkdtempSync(join(tmpdir(), 'edges-write-')) })
   after(() => rmSync(dir, { recursive: true, force: true }))
   // das echte fs, nur das n-te Umbenennen scheitert
-  const failingAt = n => {
+  const real = { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+  const failingAt = (...ns) => {
     let calls = 0
     return {
-      copyFileSync,
-      existsSync,
-      unlinkSync,
-      writeFileSync,
+      ...real,
       renameSync: (from, to) => {
         calls++
-        if (calls === n) throw new Error('EBUSY: locked')
+        if (ns.includes(calls)) throw new Error('EBUSY: locked')
         renameSync(from, to)
+      },
+    }
+  }
+  // das n-te Füllen einer angelegten Datei bricht nach der Hälfte ab
+  const fullAt = n => {
+    let calls = 0
+    return {
+      ...real,
+      writeFileSync: (fd, data) => {
+        calls++
+        if (calls !== n) return writeFileSync(fd, data)
+        writeFileSync(fd, String(data).slice(0, 2))
+        throw new Error('ENOSPC: no space left')
       },
     }
   }
@@ -428,12 +498,53 @@ describe('writeOutputs: all new or all as before', () => {
     assert.deepEqual(names(), ['a.json', 'b.html'])
   })
 
+  test('a file that could only be half written is removed again, staging file or copy', () => {
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    // 1 and 2 fill the staging files, 3 and 4 the copies of the old targets
+    for (const n of [1, 2, 3, 4]) {
+      assert.throws(() => writeOutputs([[a, 'x'], [b, 'y']], fullAt(n)), /ENOSPC/, `write ${n}`)
+      assert.equal(readFileSync(a, 'utf8'), 'old a', `write ${n}`)
+      assert.equal(readFileSync(b, 'utf8'), 'old b', `write ${n}`)
+      assert.deepEqual(names(), ['a.json', 'b.html'], `write ${n}`)
+    }
+  })
+
   test('the first rename fails: nothing was replaced', () => {
     const a = join(dir, 'a.json'), b = join(dir, 'b.html')
     assert.throws(() => writeOutputs([[a, 'x'], [b, 'y']], failingAt(1)), /EBUSY/)
     assert.equal(readFileSync(a, 'utf8'), 'old a')
     assert.equal(readFileSync(b, 'utf8'), 'old b')
     assert.deepEqual(names(), ['a.json', 'b.html'])
+  })
+})
+
+describe('writeOutputs, when putting back fails too', () => {
+  test('the error names the target and the copy of the old state stays beside it', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'edges-lost-'))
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    writeFileSync(a, 'old a')
+    writeFileSync(b, 'old b')
+    let calls = 0
+    const fs = {
+      closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync,
+      // 1: a is replaced. 2: b fails. 3: putting a back fails.
+      renameSync: (from, to) => {
+        calls++
+        if (calls >= 2) throw new Error('EBUSY: locked')
+        renameSync(from, to)
+      },
+    }
+    let message = ''
+    try { writeOutputs([[a, 'new a'], [b, 'new b']], fs) } catch (error) { message = error.message }
+    const left = readdirSync(dir).sort()
+    const copy = left.find(name => name.endsWith('.bak'))
+    const kept = copy === undefined ? '' : readFileSync(join(dir, copy), 'utf8')
+    rmSync(dir, { recursive: true })
+    assert.match(message, /EBUSY/)
+    assert.ok(message.includes(`nicht zurückgesetzt: ${a}`), message)
+    assert.equal(left.length, 3, left.join(' '))
+    assert.match(copy ?? '', /^a\.json\.[0-9a-f]{12}\.bak$/)
+    assert.equal(kept, 'old a')
   })
 })
 

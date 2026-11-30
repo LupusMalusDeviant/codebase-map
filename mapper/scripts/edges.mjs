@@ -65,14 +65,19 @@ const hasFeatureSection = /^## Features\b/m.test(index)
 const features = []
 // Zeile für Zeile: erst die Zeile der Tabelle erkennen (Name, Kurzbeschreibung, Link in der dritten Spalte),
 // dann den Slug prüfen. Ein Muster, das nur gültige Slugs fängt, liesse eine Zeile mit kaputtem Link still aus.
-for (const line of featureText.split('\n')) {
+const featureLines = featureText.split('\n')
+const isRule = line => /^\|[\s:|-]*-[\s:|-]*$/.test(line ?? '')
+for (let i = 0; i < featureLines.length; i++) {
+  const line = featureLines[i]
+  // Kopfzeile (die Zeile über der Trennlinie) und Trennlinie sind keine Features.
+  if (!line.startsWith('|') || isRule(line) || isRule(featureLines[i + 1])) continue
   const row = /^\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|([^|]*)\|/.exec(line)
-  const target = row === null ? null : /\]\(([^)]*)\)/.exec(row[3])?.[1]
-  if (target === null || target === undefined) continue
-  const slug = /^\.\/(.*)\.md$/.exec(target.trim())?.[1]
+  const target = row === null ? undefined : /\]\(([^)]*)\)/.exec(row[3])?.[1]
+  const slug = target === undefined ? undefined : /^\.\/(.*)\.md$/.exec(target.trim())?.[1]
   if (slug === undefined) {
-    // Ohne "## Features" wird der ganze INDEX durchsucht; dort gehören fremde Links zu anderen Tabellen.
-    if (hasFeatureSection) fail(`Ungültiger Link in der Feature-Tabelle: "${target}". Erwartet wird "./<slug>.md".`)
+    // Im Abschnitt "## Features" ist jede Tabellenzeile ein Feature und braucht ihren Link.
+    // Ohne den Abschnitt wird der ganze INDEX durchsucht; dort gehören andere Zeilen zu anderen Tabellen.
+    if (hasFeatureSection) fail(`Ungültiger Link in der Feature-Tabelle, erwartet wird "./<slug>.md" in der dritten Spalte: ${line.trim()}`)
     continue
   }
   if (!SLUG.test(slug) || slug.includes('..')) fail(`Ungültiger Feature-Slug im INDEX: "${slug}". Erlaubt sind Buchstaben, Ziffern, Punkt, Unterstrich und Bindestrich, ohne Pfad.`)
@@ -139,7 +144,10 @@ function linkedPart(rel, withLast = false) {
   return null
 }
 const isPlainFile = path => linkedPart(path) === null && isPlainAt(join(repo, path))
-const listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0').filter(Boolean)
+// Sortiert nach Zeichencode und ohne Doppelte: git nennt unverfolgte Dateien vor den verfolgten, und welcher Beleg
+// für eine Kante zuerst gefunden wird, darf nicht davon abhängen, ob eine Datei schon im Index steht.
+const listed = [...new Set(git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0').filter(Boolean))]
+  .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
 const tracked = listed.filter(isPlainFile)
 const linked = listed.filter(p => linkedPart(p, true) !== null)
 if (linked.length) warnings.push(`${linked.length} Symlink(s) übergangen (z. B. ${linked[0]}): gelesen werden nur gewöhnliche Dateien im Repo.`)
@@ -352,7 +360,9 @@ for (const e of rows) if (!known.includes(e)) warnings.push(`Kante ${e.from} > $
 // Geänderte oder neue Quelldateien: -z liefert rohe Namen, --untracked-files=all auch die Dateien in einem
 // neuen Ordner (sonst nur den Ordner). Nach einer Umbenennung folgt der alte Name als eigener Eintrag.
 const dirtySources = () => {
-  const out = gitOrNull('status', '--porcelain', '-z', '--untracked-files=all')
+  // Roh, ohne trim: die ersten zwei Zeichen jedes Eintrags sind der Zustand, und der kann mit einem Leerzeichen beginnen.
+  let out = null
+  try { out = git('status', '--porcelain', '-z', '--untracked-files=all') } catch {}
   if (out === null) {
     warnings.push('git status ist fehlgeschlagen; isDirty steht vorsichtshalber auf true.')
     return true

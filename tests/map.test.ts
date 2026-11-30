@@ -112,6 +112,19 @@ describe('Codebase Map', () => {
     expect((held.get('map') as any).note).toBe('unreadable')
   })
 
+  test('… also when a read after the failed question would have worked', async ($: any, on: any) => {
+    const path = '/w/docs/blueprints/edges.json'
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+      [path]: EMPTY_EDGES,
+    }
+    const held = await boot($, on, files, {}, [], [path])
+    const map = held.get('map') as any
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe('unreadable')
+  })
+
   test('a blueprint without edges.json has nothing to name', async ($: any, on: any) => {
     const files: Record<string, string> = {
       '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
