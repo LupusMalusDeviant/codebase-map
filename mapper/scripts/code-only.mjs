@@ -10,7 +10,10 @@ export const langOf = path =>
   /\.(cs|razor|cshtml)$/i.test(path) ? 'cs' : /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(path) ? 'ts' : /\.go$/i.test(path) ? 'go' : /\.py$/i.test(path) ? 'py' : 'java'
 
 const CHAR = /'(?:[^'\\\n]|\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{1,4}|[^\n]))'/y
-const IDENT = /[A-Za-z_][\w]*/y
+// Ein Name ganz, auch mit Umlauten; in JavaScript, Java und Kotlin gehört "$" dazu. Ein halber Name wäre ein
+// anderes Wort: "$return" ist nicht "return", "Papierkorbübersicht" nicht "Papierkorb".
+const IDENT = /[\p{L}_][\p{L}\p{N}_]*/uy
+const IDENT_DOLLAR = /[\p{L}_$][\p{L}\p{N}_$]*/uy
 // Nach diesen Zeichen und Wörtern beginnt mit "/" ein regulärer Ausdruck, sonst ist es eine Division.
 const BEFORE_REGEX = '(,=:[!&|?{;+-*%~^'
 const WORD_BEFORE_REGEX = /^(return|typeof|case|in|of|void|delete|throw|yield|await|do|else)$/
@@ -46,6 +49,19 @@ const scanText = (text, lang, isKotlin) => {
     while (k < n) {
       const ch = text[k]
       if (ch === '\n' && !o.isMulti) break
+      if (o.esc === 'pyraw' && ch === '\\') {
+        // Rohzeichenkette: "\" schützt nur das Anführungszeichen (und sich selbst), keine Klammer.
+        k += text[k + 1] === o.close[0] || text[k + 1] === '\\' ? 2 : 1
+        continue
+      }
+      if (o.isPython && ch === '\\' && text[k + 1] === 'N' && text[k + 2] === '{') {
+        // \N{SNOWMAN} ist ein benanntes Zeichen, kein Ausdruck.
+        const e = text.indexOf('}', k + 3)
+        k = e < 0 ? n : e + 1
+        continue
+      }
+      // "\{" ist in Python keine Maskierung: die Klammer öffnet weiter einen Ausdruck.
+      if (o.isPython && o.hole && ch === '\\' && text[k + 1] === '{') { k++; continue }
       if (o.esc === 'backslash' && ch === '\\') {
         // "\" vor dem Zeilenende setzt eine einzeilige Zeichenkette nur dort fort, wo die Sprache es erlaubt.
         if (text[k + 1] === '\n' && !o.isMulti && !o.hasContinuation) { k++; break }
@@ -63,11 +79,12 @@ const scanText = (text, lang, isKotlin) => {
       if (o.hole?.kind === 'brace' && ch === '{') {
         const r = run('{', k)
         // {{ ist eine wörtliche Klammer; bei $$"""…""" öffnen erst so viele Klammern wie Dollarzeichen.
-        if (o.hole.n === 1 && r >= 2) { k += 2; continue }
+        // Die ganze Folge auf einmal: Paare sind Text, eine übrige einzelne Klammer öffnet danach den Ausdruck.
+        if (o.hole.n === 1 && r >= 2) { k += r - (r % 2); continue }
         if (r < o.hole.n) { k += r; continue }
         const inside = k + r
         hide(seg, inside)
-        const end = code(inside, { isLine: !o.isMulti })
+        const end = code(inside, { isLine: !o.isMulti, hasFormat: true })
         seg = end
         if (text[end] !== '}') { k = end; continue }
         k = end + Math.min(o.hole.n, run('}', end))
@@ -81,7 +98,7 @@ const scanText = (text, lang, isKotlin) => {
           k = text[end] === '}' ? end + 1 : end
           continue
         }
-        const name = o.hole.hasIdent ? match(IDENT, k + 1) : null
+        const name = o.hole.hasIdent ? match(IDENT, k + 1) : null // Kotlin: "$name", ohne "$" im Namen
         if (name) {
           hide(seg, k + 1)
           seg = k + 1 + name[0].length
@@ -136,15 +153,41 @@ const scanText = (text, lang, isKotlin) => {
     const q = text[quoteAt]
     const isTriple = at(q.repeat(3), quoteAt)
     const hole = /f/i.test(prefix) ? { kind: 'brace', n: 1 } : null
-    return string(start, quoteAt + (isTriple ? 3 : 1), { close: isTriple ? q.repeat(3) : q, isMulti: isTriple, esc: 'backslash', hasContinuation: true, hole })
+    const esc = /r/i.test(prefix) ? 'pyraw' : 'backslash'
+    return string(start, quoteAt + (isTriple ? 3 : 1), { close: isTriple ? q.repeat(3) : q, isMulti: isTriple, esc, isPython: esc === 'backslash' && !/b/i.test(prefix), hasContinuation: true, hole })
   }
 
   // Code ab `i`. Ohne `hole` bis zum Ende; mit `hole` bis zur schliessenden Klammer des Ausdrucks (zurück: ihre
   // Stelle) oder, in einer einzeiligen Zeichenkette, bis zum Zeilenende.
+  // Die Formatangabe eines Ausdrucks ({count:N2}, {x:#x}) ab dem ":" ist Text, bis zur schliessenden Klammer
+  // (zurück: ihre Stelle). Ein Ausdruck darin ({x:{width}}) ist wieder Code.
+  const formatSpec = (i, hole) => {
+    let seg = i
+    let k = i
+    while (k < n) {
+      const c = text[k]
+      if (c === '}' || (c === '\n' && hole.isLine)) break
+      if (c === '{') {
+        hide(seg, k + 1)
+        const end = code(k + 1, hole)
+        seg = end
+        k = end
+        if (text[end] !== '}') break
+        k = end + 1
+        continue
+      }
+      k++
+    }
+    hide(seg, k)
+    return k
+  }
+
   const code = (i, hole) => {
     let depth = 0
+    let round = 0
     let last = ''
     let lastWord = ''
+    const ident = lang === 'ts' || lang === 'java' ? IDENT_DOLLAR : IDENT
     while (i < n) {
       const ch = text[i]
       if (hole) {
@@ -153,11 +196,19 @@ const scanText = (text, lang, isKotlin) => {
           if (depth === 0) return i
           depth--
         } else if (ch === '{') depth++
+        else if (ch === '(' || ch === '[') round++
+        else if (ch === ')' || ch === ']') round--
+        else if (ch === ':' && hole.hasFormat && depth === 0 && round <= 0) {
+          // "::" (global::System) ist kein Beginn einer Formatangabe.
+          if (text[i + 1] === ':') { i += 2; last = ':'; lastWord = ''; continue }
+          return formatSpec(i, hole)
+        }
       }
       if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i++; continue }
       if (lang === 'py') {
-        // In einem Ausdruck {x:#x} ist "#" eine Formatangabe, kein Kommentar.
-        if (ch === '#' && !hole) { const e = eol(i); hide(i, e); i = e; continue }
+        // Ein Kommentar in einem Ausdruck geht nur über mehrere Zeilen (ab Python 3.12); in einer einzeiligen
+        // Zeichenkette ist "#" dort kein Kommentar.
+        if (ch === '#' && !hole?.isLine) { const e = eol(i); hide(i, e); i = e; continue }
       } else {
         if (at('//', i)) { const e = eol(i); hide(i, e); i = e; continue }
         if (at('/*', i)) {
@@ -168,7 +219,7 @@ const scanText = (text, lang, isKotlin) => {
           continue
         }
       }
-      const word = match(IDENT, i)
+      const word = match(ident, i)
       if (word) {
         const after = i + word[0].length
         const next = text[after]
@@ -219,17 +270,55 @@ const scanText = (text, lang, isKotlin) => {
 
 // Razor: Attributwerte sind dort oft Code (TItem="Document"), darum bleiben Zeichenketten stehen. Leer wird der
 // Fliesstext hinter "@:" bis auf die @-Ausdrücke darin; "@@" ist ein wörtliches "@" und kein Ausdruck.
-const RAZOR_PART = /@@|@(?:\([^)\n]*\)|[A-Za-z_][\w.]*(?:\([^)\n]*\))?)/g
+// "@:" leitet nur am Anfang einer Zeile Text ein; in einer Zeichenkette ("@:") ist es keiner.
+// Ein Ausdruck ist @(…) mit zueinander passenden Klammern oder @Name, gefolgt von .Name, (…) und […].
+const RAZOR_NAME = /[\p{L}_][\p{L}\p{N}_]*/uy
 const razorText = stripped =>
-  stripped.replace(/@:[^\n]*/g, line => {
-    let out = ''
-    let last = 0
-    for (const part of line.matchAll(RAZOR_PART)) {
-      const isCode = part[0] !== '@@' && part.index >= 2
-      out += ' '.repeat(part.index - last) + (isCode ? part[0] : ' '.repeat(part[0].length))
-      last = part.index + part[0].length
+  stripped.replace(/^([ \t]*)@:([^\n]*)/gm, (whole, indent, line) => {
+    const out = line.split('').map(() => ' ')
+    const keep = (from, to) => { for (let k = from; k < to; k++) out[k] = line[k] }
+    // Stelle hinter der Klammer, die zu der an `at` passt; ohne Gegenstück -1.
+    const closing = at => {
+      const open = line[at]
+      const close = open === '(' ? ')' : ']'
+      let depth = 0
+      for (let k = at; k < line.length; k++) {
+        if (line[k] === open) depth++
+        else if (line[k] === close && --depth === 0) return k + 1
+      }
+      return -1
     }
-    return out + ' '.repeat(line.length - last)
+    let i = 0
+    while (i < line.length) {
+      if (line[i] !== '@') { i++; continue }
+      if (line[i + 1] === '@') { i += 2; continue }
+      let end = -1
+      if (line[i + 1] === '(') end = closing(i + 1)
+      else {
+        RAZOR_NAME.lastIndex = i + 1
+        const name = RAZOR_NAME.exec(line)
+        if (name) {
+          end = i + 1 + name[0].length
+          for (;;) {
+            if (line[end] === '(' || line[end] === '[') {
+              const after = closing(end)
+              if (after < 0) break
+              end = after
+              continue
+            }
+            if (line[end] !== '.') break
+            RAZOR_NAME.lastIndex = end + 1
+            const next = RAZOR_NAME.exec(line)
+            if (!next) break
+            end += 1 + next[0].length
+          }
+        }
+      }
+      if (end < 0) { i++; continue }
+      keep(i, end)
+      i = end
+    }
+    return `${indent}  ${out.join('')}`
   })
 
 // raw: der Text der Datei; stripped: derselbe ohne Kommentare (für Razor, wie ihn edges.mjs schon hat).

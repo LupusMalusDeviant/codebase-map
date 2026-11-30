@@ -836,7 +836,7 @@ describe('codeOnly: what stays of a source text as code', () => {
   test('Python: plain, prefixed and triple-quoted strings go, the expression in an f-string stays', () => {
     assert.deepEqual(wordsOf('note = "Document"\nother = \'Document\'\n', 'a.py'), ['note', 'other'])
     assert.deepEqual(wordsOf('a = rb"Document"\nb = """Document\nFolder"""\nc = 1  # Document\n', 'a.py'), ['a', 'b', 'c'])
-    assert.deepEqual(wordsOf('a = f"x {Document.name} y {{Folder}} {n:#x}"\nb = Token\n', 'a.py'), ['a', 'Document', 'name', 'n', 'x', 'b', 'Token'])
+    assert.deepEqual(wordsOf('a = f"x {Document.name} y {{Folder}} {n:#x}"\nb = Token\n', 'a.py'), ['a', 'Document', 'name', 'n', 'b', 'Token'])
   })
 
   test('escaped interpolation markers are text: {{…}} in C# and Python, \\${…} in JavaScript and Kotlin', () => {
@@ -882,6 +882,38 @@ describe('codeOnly: what stays of a source text as code', () => {
   test('Go and Java: raw strings, text blocks, runes', () => {
     assert.deepEqual(wordsOf('a := `Document\n"Folder`\nb := Token\n', 'a.go'), ['a', 'b', 'Token'])
     assert.deepEqual(wordsOf('String a = """\n  Document "x"\n  """;\nchar c = \'"\';\nFolder f;', 'A.java'), ['String', 'a', 'char', 'c', 'Folder', 'f'])
+  })
+
+  test('a name is read whole: "$" and umlauts belong to it', () => {
+    assert.deepEqual(wordsOf('const n = $return / 2; const s = "http://example/Document";', 'a.js'), ['const', 'n', 'return', 'const', 's'])
+    const kotlin = codeOnly('val a = "$Papierkorbübersicht"', '', 'a.kt')
+    assert.match(kotlin, /Papierkorbübersicht/)
+    assert.deepEqual(wordsOf('var größe = Document;', 'a.cs').slice(-1), ['Document'])
+  })
+
+  test('the format of an interpolation is text, an expression inside it is code', () => {
+    assert.deepEqual(wordsOf('var a = $"{count:Document} {(ok ? Folder.A : Token.B):N2} {global::Sys.X}";', 'a.cs'), ['var', 'a', 'count', 'ok', 'Folder', 'A', 'Token', 'B', 'global', 'Sys', 'X'])
+    assert.deepEqual(wordsOf('a = f"{count:Document} {x:{width}.{Folder}} {items[1:Token]}"\n', 'a.py'), ['a', 'count', 'x', 'width', 'Folder', 'items', 'Token'])
+  })
+
+  test('Python: \\N{…} is a character, a raw f-string still opens at "{", a comment in a multi-line expression is one', () => {
+    assert.deepEqual(wordsOf('a = f"\\N{SNOWMAN} {Document}"\n', 'a.py'), ['a', 'Document'])
+    assert.deepEqual(wordsOf('a = rf"\\{Document} \\d"\nb = Folder\n', 'a.py'), ['a', 'Document', 'b', 'Folder'])
+    assert.deepEqual(wordsOf('a = f"""{1 # Document\n}"""\nb = Folder\n', 'a.py'), ['a', 'b', 'Folder'])
+    assert.deepEqual(wordsOf('a = f"{n:#x} {Document}"\n', 'a.py'), ['a', 'n', 'Document'])
+  })
+
+  test('a long run of escaped braces is read once, not once per pair', () => {
+    const text = `a = f"${'{'.repeat(200000)}${'}'.repeat(200000)}"\nb = Document\n`
+    const started = Date.now()
+    assert.deepEqual(wordsOf(text, 'a.py'), ['a', 'b', 'Document'])
+    assert.ok(Date.now() - started < 2000, `took ${Date.now() - started} ms`)
+    assert.deepEqual(wordsOf('var a = $"{{{Document}}}";', 'a.cs'), ['var', 'a', 'Document'])
+  })
+
+  test('Razor: an expression keeps its balanced brackets, and "@:" inside a string is no text line', () => {
+    assert.deepEqual(wordsOf('@:Result @(Format(1) + Document.Count) rest @Folder.Items[Token.Id].Name(x) tail\n', 'a.cshtml'), ['Format', 'Document', 'Count', 'Folder', 'Items', 'Token', 'Id', 'Name', 'x'])
+    assert.deepEqual(wordsOf('@{ var s = "@:"; var d = new Document(); }\n', 'a.cshtml').slice(-1), ['Document'])
   })
 
   test('Razor: behind "@:" only expressions stay, and "@@" is a literal "@"', () => {
