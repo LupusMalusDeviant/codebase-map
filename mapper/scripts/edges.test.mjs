@@ -941,6 +941,31 @@ describe('codeOnly: what stays of a source text as code', () => {
     assert.deepEqual(wordsOf('s = "\\N{unfinished\nDocument()\n', 'a.py'), ['s', 'Document'])
   })
 
+  test('a long run of "$" without a string behind it is read once', () => {
+    const text = `var a = ${'$'.repeat(400000)};\nvar b = Document;\n`
+    const started = Date.now()
+    assert.deepEqual(wordsOf(text, 'a.cs'), ['var', 'a', 'var', 'b', 'Document'])
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`)
+  })
+
+  test('Python: a raw string goes on behind a backslash at the end of the line', () => {
+    assert.deepEqual(wordsOf('s = r"hello \\\nDocument"\nt = rf"x \\\nFolder {Token}"\nu = Other\n', 'a.py'), ['s', 't', 'Token', 'u', 'Other'])
+  })
+
+  test('Python: \\N{…} inside a format is a character, in a raw f-string it is an expression', () => {
+    assert.deepEqual(wordsOf('a = f"{value:\\N{SNOWMAN}} {Document}"\n', 'a.py'), ['a', 'value', 'Document'])
+    assert.deepEqual(wordsOf('a = rf"{value:\\N{width}}"\n', 'a.py'), ['a', 'value', 'width'])
+  })
+
+  test('Kotlin: block comments nest, also inside an interpolation', () => {
+    assert.deepEqual(wordsOf('val s = "${1 /* outer /* inner */ } */ + Document.value}"\nval t = Folder\n', 'a.kt'), ['val', 's', 'Document', 'value', 'val', 't', 'Folder'])
+    assert.deepEqual(wordsOf('int a = 1; /* outer /* inner */ Document d; /* x */ Folder f;', 'A.java'), ['int', 'a', 'Document', 'd', 'Folder', 'f'])
+  })
+
+  test('Go: a rune outside the basic plane is one character', () => {
+    assert.deepEqual(wordsOf('var r = \'😀\'+\'"\'; var d = Document{}\n', 'a.go'), ['var', 'r', 'var', 'd', 'Document'])
+  })
+
   test('Razor: behind "@:" only expressions stay, and "@@" is a literal "@"', () => {
     assert.deepEqual(wordsOf('@:literal @@Document and @Folder.Name\n<b TItem="Token"></b>\n', 'a.cshtml'), ['Folder', 'Name', 'b', 'TItem', 'Token', 'b'])
   })
@@ -951,8 +976,9 @@ describe('shipped libraries and the name of the folder (found on a real repo)', 
     const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' }, 'kept/blueprints')
     const outside = mkdtempSync(join(tmpdir(), 'edges-away-'))
     t.after(() => rmSync(outside, { recursive: true, force: true }))
-    mkdirSync(join(outside, 'blueprints'))
-    writeFileSync(join(outside, 'blueprints/INDEX.md'), readFileSync(join(root, 'kept/blueprints/INDEX.md')))
+    // "Blueprints": found only by listing the folder behind the link, which the script must not do
+    mkdirSync(join(outside, 'Blueprints'))
+    writeFileSync(join(outside, 'Blueprints/INDEX.md'), readFileSync(join(root, 'kept/blueprints/INDEX.md')))
     try {
       symlinkSync(outside, join(root, 'Docs'), process.platform === 'win32' ? 'junction' : 'dir')
     } catch (error) {
@@ -961,10 +987,11 @@ describe('shipped libraries and the name of the folder (found on a real repo)', 
     }
     const ran = spawnSync(process.execPath, [SCRIPT, root, '--json'], { encoding: 'utf8' })
     assert.equal(ran.status, 2, ran.stdout)
-    assert.match(ran.stderr, /nicht im Repo/)
+    // where case matters the folder behind the link is not even found; elsewhere it is found and refused
+    assert.match(ran.stderr, /nicht im Repo|INDEX nicht gefunden/)
     assert.equal(ran.stdout, '')
     // named explicitly, it is the caller's choice and is read as before
-    const named = spawnSync(process.execPath, [SCRIPT, root, '--index', 'Docs/blueprints/INDEX.md', '--json'], { encoding: 'utf8' })
+    const named = spawnSync(process.execPath, [SCRIPT, root, '--index', 'Docs/Blueprints/INDEX.md', '--json'], { encoding: 'utf8' })
     assert.equal(named.status, 0, named.stderr)
   })
 

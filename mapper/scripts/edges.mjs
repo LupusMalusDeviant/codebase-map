@@ -40,24 +40,30 @@ const repo = args.find((a, i) => !a.startsWith('--') && !['--index', '--lang'].i
 const trueCase = (base, parts) => {
   let at = base
   const out = []
+  // Hinter einem Symlink wird nicht nachgesehen, auch nicht, was dort liegt: ab da gelten die genauen Namen,
+  // und die Prüfung unten weist den Pfad ab, wenn er aus dem Repo führt.
+  let isLinked = false
   for (const want of parts) {
     let names = []
-    try { names = readdirSync(at) } catch {}
+    if (!isLinked) try { names = readdirSync(at) } catch {}
     const close = names.filter(n => n.toLowerCase() === want.toLowerCase())
     const name = names.includes(want) || close.length !== 1 ? want : close[0]
     out.push(name)
     at = join(at, name)
+    try { isLinked ||= lstatSync(at).isSymbolicLink() } catch {}
   }
   return out.join('/')
 }
-const indexPath = resolve(repo, option('--index', trueCase(resolve(repo), ['docs', 'blueprints', 'INDEX.md'])))
+// Gesucht wird nur ohne --index.
+const givenIndex = option('--index', null)
+const indexPath = resolve(repo, givenIndex ?? trueCase(resolve(repo), ['docs', 'blueprints', 'INDEX.md']))
 if (!existsSync(indexPath)) {
   console.error(`INDEX nicht gefunden: ${indexPath}\nErst die Feature-Tabelle und den Abschnitt "## Zuordnung" in INDEX.md schreiben, dann das Skript aufrufen.`)
   process.exit(2)
 }
 // Der selbst gefundene INDEX muss im Repo liegen: führt docs, blueprints oder INDEX.md als Symlink hinaus, wird
 // nichts gelesen. Wer --index angibt, hat den Pfad selbst gewählt.
-if (!flag('--index')) {
+if (givenIndex === null) {
   let isInside = false
   try {
     isInside = realpathSync(indexPath).startsWith(realpathSync(resolve(repo)) + sep)

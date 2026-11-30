@@ -9,7 +9,8 @@
 export const langOf = path =>
   /\.(cs|razor|cshtml)$/i.test(path) ? 'cs' : /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(path) ? 'ts' : /\.go$/i.test(path) ? 'go' : /\.py$/i.test(path) ? 'py' : 'java'
 
-const CHAR = /'(?:[^'\\\n]|\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{1,4}|[^\n]))'/y
+// Mit "u": ein Zeichen ausserhalb der Grundebene ('😀') ist ein Zeichen, nicht zwei.
+const CHAR = /'(?:[^'\\\n]|\\(?:u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{1,4}|[^\n]))'/uy
 // Ein Name ganz, auch mit Umlauten; in JavaScript, Java und Kotlin gehört "$" dazu. Ein halber Name wäre ein
 // anderes Wort: "$return" ist nicht "return", "Papierkorbübersicht" nicht "Papierkorb".
 const IDENT = /[\p{L}_][\p{L}\p{N}_]*/uy
@@ -61,8 +62,9 @@ const scanText = (text, lang, isKotlin) => {
       const ch = text[k]
       if (ch === '\n' && !o.isMulti) break
       if (o.esc === 'pyraw' && ch === '\\') {
-        // Rohzeichenkette: "\" schützt nur das Anführungszeichen (und sich selbst), keine Klammer.
-        k += text[k + 1] === o.close[0] || text[k + 1] === '\\' ? 2 : 1
+        // Rohzeichenkette: "\" schützt nur das Anführungszeichen (und sich selbst), keine Klammer. Vor dem
+        // Zeilenende setzt es auch sie in der nächsten Zeile fort.
+        k += text[k + 1] === o.close[0] || text[k + 1] === '\\' || text[k + 1] === '\n' ? 2 : 1
         continue
       }
       if (o.isPython && ch === '\\' && text[k + 1] === 'N' && text[k + 2] === '{') {
@@ -97,7 +99,7 @@ const scanText = (text, lang, isKotlin) => {
         if (r < o.hole.n) { k += r; continue }
         const inside = k + r
         hide(seg, inside)
-        const end = inner(inside, { isLine: !o.isMulti, hasFormat: true })
+        const end = inner(inside, { isLine: !o.isMulti, hasFormat: true, hasNamed: o.isPython === true })
         seg = end
         if (text[end] !== '}') { k = end; continue }
         k = end + Math.min(o.hole.n, run('}', end))
@@ -180,6 +182,13 @@ const scanText = (text, lang, isKotlin) => {
     while (k < n) {
       const c = text[k]
       if (c === '}' || (c === '\n' && hole.isLine)) break
+      if (hole.hasNamed && c === '\\' && text[k + 1] === 'N' && text[k + 2] === '{') {
+        // \N{SNOWMAN} ist auch in der Formatangabe ein benanntes Zeichen, kein Ausdruck.
+        let e = k + 3
+        while (e < n && e < k + 103 && text[e] !== '}' && text[e] !== '\n') e++
+        k = text[e] === '}' ? e + 1 : k + 2
+        continue
+      }
       if (c === '{') {
         hide(seg, k + 1)
         const end = inner(k + 1, hole)
@@ -225,8 +234,12 @@ const scanText = (text, lang, isKotlin) => {
       } else {
         if (at('//', i)) { const e = eol(i); hide(i, e); i = e; continue }
         if (at('/*', i)) {
-          const e = text.indexOf('*/', i + 2)
-          const end = e < 0 ? n : e + 2
+          // In Kotlin dürfen Blockkommentare ineinander liegen; der äussere endet erst mit seinem eigenen "*/".
+          let end = i + 2
+          let open = 1
+          while (end < n && open > 0) {
+            if (isKotlin && at('/*', end)) { open++; end += 2 } else if (at('*/', end)) { open--; end += 2 } else end++
+          }
           hide(i, end)
           i = end
           continue
@@ -249,6 +262,8 @@ const scanText = (text, lang, isKotlin) => {
       }
       const after = stringAt(i)
       if (after > i) { i = after; last = 'x'; lastWord = ''; continue }
+      // Eine Folge von "$" ohne Zeichenkette dahinter in einem Schritt: sonst würde sie an jeder Stelle neu geprüft.
+      if (lang === 'cs' && ch === '$') { i += run('$', i); last = '$'; lastWord = ''; continue }
       if (lang === 'ts' && ch === '/' && (last === '' || BEFORE_REGEX.includes(last) || (last === 'a' && WORD_BEFORE_REGEX.test(lastWord)))) {
         // Regulärer Ausdruck: bis zum "/" ausserhalb einer Zeichenklasse. Endet er in der Zeile nicht, gilt die Zeile.
         // Das Zeilenende wird beim Lesen gefunden, nicht vorab gesucht: sonst kostet jeder Ausdruck die ganze Zeile.
