@@ -10,6 +10,7 @@ import {
   PAGE_PATH,
   blueprintSlugOf,
   buildMap,
+  codeSpan,
   featureOf,
   isDrawn,
   parseStamp,
@@ -70,7 +71,9 @@ const loadMap = async ($: EngineInterface, root: string, index: string): Promise
     }
   }
   // edges.json ist die Quelle der Kanten; fehlt sie, liest buildMap den Mermaid-Block im INDEX.
-  const edges = await readOrNull($, join(root, EDGES_PATH)).catch(() => null)
+  // Da, aber nicht lesbar (Zugriff verweigert): ein leerer Text, den buildMap als unlesbar meldet. null heisst "fehlt".
+  const edgesPath = join(root, EDGES_PATH)
+  const edges = (await $.fs.exists(edgesPath).catch(() => false)) ? await $.fs.read(edgesPath).catch(() => '') : null
   const hasPage = await $.fs.exists(join(root, PAGE_PATH)).catch(() => false)
   return { ...buildMap(index, features, edges), hasPage }
 }
@@ -347,7 +350,7 @@ const picker = (
 }
 
 const isLoose = (map: MapData, from: string, to: string) => {
-  const edge = (map.edges ?? []).find(one => one.from === from && one.to === to)
+  const edge = (map.edges ?? []).find(one => one.from === from && one.to === to && isDrawn(one))
   const drawn = edge?.kinds.filter(kind => kind !== 'cross') ?? []
   return drawn.length > 0 && drawn.every(kind => kind === 'runtime' || kind === 'http')
 }
@@ -357,8 +360,9 @@ const edgeLine = (map: MapData, edge: MapEdge, other: string, lang: Lang) => {
   const t = TEXT[lang]
   const facts = [
     edge.kinds.map(kind => t.kind[kind]).join(', '),
-    edge.via.map(one => `\`${one}\``).join(', '),
-    edge.proof === null ? '' : `\`${edge.proof}\``,
+    // Über codeSpan: via und Beleg stammen aus dem Repo und dürfen kein Markdown werden.
+    edge.via.map(codeSpan).join(', '),
+    edge.proof === null ? '' : codeSpan(edge.proof),
     map.source === 'json' && !edge.isVerified ? t.unverified : '',
   ].filter(one => one !== '')
   return `- ${nameOf(map, other)}${facts.length === 0 ? '' : ` (${facts.join('; ')})`}`

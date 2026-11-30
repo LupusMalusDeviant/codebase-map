@@ -3,8 +3,9 @@
 // Aufruf:  node edges.mjs <repo> [--index docs/blueprints/INDEX.md] [--check] [--json] [--write] [--no-mermaid]
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { join, resolve, sep } from 'node:path'
 
 import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
 
@@ -55,10 +56,14 @@ const sectionOf = (text, heading) => {
   const end = rest.search(/^#{1,2} /m)
   return end < 0 ? rest : rest.slice(0, end)
 }
-// Feature-Tabelle aus "## Features" (sonst aus dem ganzen INDEX), je Slug nur einmal.
-const featureText = sectionOf(index, /^## Features\b/m) || index
+// Feature-Tabelle aus "## Features", je Slug nur einmal. Nur ein INDEX ganz ohne diese Überschrift (ältere
+// Blueprints) wird als Ganzes durchsucht: ein leerer Abschnitt darf keine Tabelle weiter unten zur Feature-Liste machen.
+const featureText = /^## Features\b/m.test(index) ? sectionOf(index, /^## Features\b/m) : index
+// Ein Slug ist ein Dateiname ohne Endung: kein Pfad, kein "..". Er wird zu einem Pfad im Blueprint-Ordner.
+const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 const features = []
 for (const [, name, summary, slug] of featureText.matchAll(/^\|\s*([^|\n]+?)\s*\|\s*([^|\n]*?)\s*\|[^|\n]*\]\(\.\/([^)\s]+?)\.md\)[^|\n]*\|/gm)) {
+  if (!SLUG.test(slug) || slug.includes('..')) fail(`Ungültiger Feature-Slug im INDEX: "${slug}". Erlaubt sind Buchstaben, Ziffern, Punkt, Unterstrich und Bindestrich, ohne Pfad.`)
   if (!features.some(f => f.slug === slug)) features.push({ name: name.trim(), summary: summary.trim(), slug })
 }
 const bySlug = new Map(features.map(f => [f.slug, f]))
@@ -99,7 +104,14 @@ function fail(message) {
 
 // ---------- Dateien zuordnen ----------
 const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 })
-const tracked = git('ls-files', '--cached', '--others', '--exclude-standard').split('\n').filter(Boolean)
+// -z: Namen roh und durch NUL getrennt, sonst setzt git Namen mit Umlauten in Anführungszeichen.
+// Nur gewöhnliche Dateien: ein Symlink könnte auf etwas ausserhalb des Repos zeigen.
+const isPlainAt = full => { try { return lstatSync(full).isFile() } catch { return false } }
+const isPlainFile = path => isPlainAt(join(repo, path))
+const listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0').filter(Boolean)
+const tracked = listed.filter(isPlainFile)
+const linked = listed.filter(p => { try { return lstatSync(join(repo, p)).isSymbolicLink() } catch { return false } })
+if (linked.length) warnings.push(`${linked.length} Symlink(s) übergangen (z. B. ${linked[0]}): gelesen werden nur gewöhnliche Dateien im Repo.`)
 const sources = tracked.filter(p => SOURCE.test(p) && !TEST.test(p) && !SKIP.test(p))
 const owner = new Map()
 const unassigned = []
@@ -285,10 +297,14 @@ if (routes.length) {
 }
 
 // ---------- Ausgabe ----------
-const ORDER = ['Build', 'Typ', 'Laufzeit', 'HTTP', 'Querschnitt']
+const byCode = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
+// stdout ganz abgeben, bevor der Prozess endet: an einer langsamen Pipe ginge sonst der Rest verloren.
+const emit = text => new Promise((done, failed) => process.stdout.write(text, error => (error ? failed(error) : done())))
+const ORDER =['Build', 'Typ', 'Laufzeit', 'HTTP', 'Querschnitt']
 const rows = [...edges.values()]
   .map(e => ({ ...e, kinds: ORDER.filter(k => e.kinds.has(k)), via: [...e.via].slice(0, 5) }))
-  .sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to))
+  // Nach Zeichenwert, nicht nach Sprache des Systems: sonst ordnet ein schwedischer Rechner "ä" anders als ein englischer.
+  .sort((a, b) => byCode(a.from, b.from) || byCode(a.to, b.to))
 const nodeId = slug => slug.replace(/[^A-Za-z0-9]/g, '_')
 
 const EN = option('--lang', 'de') === 'en'
@@ -302,11 +318,28 @@ const fileCount = new Map()
 for (const slug of owner.values()) fileCount.set(slug, (fileCount.get(slug) ?? 0) + 1)
 const known = rows.filter(e => bySlug.has(e.from) && bySlug.has(e.to))
 for (const e of rows) if (!known.includes(e)) warnings.push(`Kante ${e.from} > ${e.to} nennt ein unbekanntes Feature; nicht geschrieben.`)
+// Geänderte oder neue Quelldateien: -z liefert rohe Namen, --untracked-files=all auch die Dateien in einem
+// neuen Ordner (sonst nur den Ordner). Nach einer Umbenennung folgt der alte Name als eigener Eintrag.
+const dirtySources = () => {
+  const out = gitOrNull('status', '--porcelain', '-z', '--untracked-files=all')
+  if (out === null) {
+    warnings.push('git status ist fehlgeschlagen; isDirty steht vorsichtshalber auf true.')
+    return true
+  }
+  const entries = out.split('\0')
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    if (entry.length < 4) continue
+    if (SOURCE.test(entry.slice(3))) return true
+    if (/[RC]/.test(entry.slice(0, 2))) { if (SOURCE.test(entries[i + 1] ?? '')) return true; i++ }
+  }
+  return false
+}
 const edgesFile = {
   schema: 1,
   generator: GENERATOR,
   commit: gitOrNull('rev-parse', 'HEAD'),
-  isDirty: (gitOrNull('status', '--porcelain') ?? '').split('\n').some(line => SOURCE.test(line.slice(3).trim().replace(/^"|"$/g, ''))),
+  isDirty: dirtySources(),
   lang: EN ? 'en' : 'de',
   features: features.map(f => ({
     slug: f.slug,
@@ -323,33 +356,69 @@ const edgesFile = {
 const edgesText = `${JSON.stringify(edgesFile, null, 2)}\n`
 // Stand und Arbeitsverzeichnis ändern sich mit jedem Commit; verglichen wird nur, was errechnet ist.
 const computedPart = text => { try { const { commit, isDirty, ...rest } = JSON.parse(text); return JSON.stringify(rest) } catch { return null } }
-// Erst vollständig daneben schreiben, dann umbenennen: ein abgebrochener Lauf lässt die alte Datei stehen.
-const writeWhole = (path, text) => {
-  const beside = `${path}.tmp`
-  writeFileSync(beside, text, 'utf8')
-  renameSync(beside, path)
+const pagePath = join(blueprintDir, 'map.html')
+// Alle Ausgaben eines Laufs: erst jede vollständig in eine eigene, neu angelegte Nachbardatei, dann alle umbenennen.
+// - Der Name der Nachbardatei ist zufällig und sie wird exklusiv angelegt ("wx"): ein vorbereiteter Symlink
+//   unter einem festen Namen kann den Schreibzugriff so nicht auf eine Quelldatei umlenken.
+// - Scheitert eine Nachbardatei, ist noch kein Ziel ersetzt: edges.json und map.html bleiben vom selben Lauf.
+const writeAll = outputs => {
+  if (outputs.length === 0) return
+  // Geschrieben wird nur in einen Ordner, der wirklich im Repo liegt (auch nach Auflösen von Symlinks).
+  const inside = (() => {
+    try {
+      const root = realpathSync(resolve(repo)), dir = realpathSync(blueprintDir)
+      return dir === root || dir.startsWith(root + sep)
+    } catch { return false }
+  })()
+  if (!inside) fail(`Der Blueprint-Ordner liegt nicht im Repo: ${blueprintDir}. Nichts geschrieben.`)
+  for (const [path] of outputs) {
+    let isDir = false
+    try { isDir = lstatSync(path).isDirectory() } catch {}
+    if (isDir) fail(`Ziel ist ein Ordner, keine Datei: ${path}. Nichts geschrieben.`)
+  }
+  const staged = []
+  try {
+    for (const [path, text] of outputs) {
+      const beside = `${path}.${randomBytes(6).toString('hex')}.tmp`
+      writeFileSync(beside, text, { encoding: 'utf8', flag: 'wx' })
+      staged.push([beside, path])
+    }
+    for (const [beside, path] of staged) renameSync(beside, path)
+  } catch (error) {
+    for (const [beside] of staged) { try { unlinkSync(beside) } catch {} }
+    console.error(`Schreiben fehlgeschlagen: ${error.message}`)
+    process.exit(1)
+  }
 }
 // --fragment: die Karte ohne Dokumentgerüst auf stdout (für ein Artefakt); schreibt nichts.
 if (flag('--fragment')) {
-  process.stdout.write(renderPage(edgesFile, { fragment: true }))
+  await emit(renderPage(edgesFile, { fragment: true }))
   process.exit(0)
 }
 // --html schreibt map.html daneben und schaltet --write ein: beide Dateien sind immer vom selben Lauf.
-if (flag('--write') || flag('--html')) writeWhole(edgesPath, edgesText)
-if (flag('--html')) {
-  if (features.length > MAX_FEATURES || known.length > MAX_EDGES) {
-    warnings.push(`map.html ohne Graph: ${features.length} Features und ${known.length} Kanten liegen über der Grenze (${MAX_FEATURES} / ${MAX_EDGES}).`)
-  }
-  writeWhole(join(blueprintDir, 'map.html'), renderPage(edgesFile))
+const pageText = renderPage(edgesFile)
+if (flag('--html') && (features.length > MAX_FEATURES || known.length > MAX_EDGES)) {
+  warnings.push(`map.html ohne Graph: ${features.length} Features und ${known.length} Kanten liegen über der Grenze (${MAX_FEATURES} / ${MAX_EDGES}).`)
 }
+writeAll([
+  ...(flag('--write') || flag('--html') ? [[edgesPath, edgesText]] : []),
+  ...(flag('--html') ? [[pagePath, pageText]] : []),
+])
 
 const check = flag('--check') ? checkBlueprints() : null
 if (check) {
-  if (!existsSync(edgesPath)) check.push('edges.json fehlt (edges.mjs --write)')
-  else if (computedPart(readText(edgesPath)) !== computedPart(edgesText)) check.push('edges.json passt nicht zum errechneten Stand (edges.mjs --write)')
+  const current = existsSync(edgesPath) && isPlainAt(edgesPath) ? readFileSync(edgesPath, 'utf8') : null
+  if (current === null) check.push('edges.json fehlt (edges.mjs --write)')
+  else if (computedPart(current) !== computedPart(edgesText)) check.push('edges.json passt nicht zum errechneten Stand (edges.mjs --write)')
+  // Eine Karte, die nicht aus der vorliegenden edges.json stammt, sähe gültig aus und zeigte Altes.
+  if (current !== null && existsSync(pagePath)) {
+    let fromCurrent = null
+    try { fromCurrent = renderPage(JSON.parse(current)) } catch {}
+    if (!isPlainAt(pagePath) || fromCurrent === null || readFileSync(pagePath, 'utf8') !== fromCurrent) check.push('map.html passt nicht zu edges.json (edges.mjs --html)')
+  }
 }
 if (flag('--json')) {
-  console.log(JSON.stringify({ sources: sources.length, assigned: owner.size, unassigned, doubled, edges: rows, check }, null, 1))
+  await emit(`${JSON.stringify({ sources: sources.length, assigned: owner.size, unassigned, doubled, edges: rows, check }, null, 1)}\n`)
   process.exit(0)
 }
 
@@ -410,7 +479,7 @@ function checkBlueprints() {
   }
   for (const f of features) {
     const file = join(blueprintDir, `${f.slug}.md`)
-    if (!existsSync(file)) { findings.push(`${f.slug}.md fehlt`); continue }
+    if (!existsSync(file) || !isPlainAt(file)) { findings.push(`${f.slug}.md fehlt`); continue }
     const md = readText(file)
     const files = sectionOf(md, /^## (Dateien|Files)\b/m)
     for (const line of files.split('\n')) {

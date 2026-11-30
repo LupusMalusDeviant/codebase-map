@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { buildMap, parseEdgesFile } from '../hooks/blueprint'
+import { buildMap, codeSpan, parseEdgesFile } from '../hooks/blueprint'
 import { MAX_COLS, layers, renderSvg } from '../hooks/svg'
 
 const INDEX = [
@@ -108,9 +108,59 @@ describe('edges.json in the map', () => {
     expect(buildMap(INDEX, FEATURES, edgesJson({ commit: null })).note).toBe(null)
   })
 
-  test('skewed entries fall out, the rest counts', () => {
-    const file = parseEdgesFile(edgesJson({ edges: [{ from: 'a', to: 'b', kinds: ['type', 'nonsense', 7], via: 'x', proof: 3 }, 'x', null, { from: 1 }] }))
-    expect(file?.edges).toEqual([{ from: 'a', to: 'b', kinds: ['type'], via: [], proof: '' }])
+  // A dropped edge would read as "no dependency": one skewed record makes the whole file unreadable.
+  test('one skewed record makes the file unreadable; nothing falls out silently', () => {
+    const good = { from: 'a', to: 'b', kinds: ['type'], via: ['X'], proof: 'x.ts:1' }
+    const feature = { slug: 'a', name: 'A', summary: '', role: 'domain', globs: [], fileCount: 0 }
+    expect(parseEdgesFile(edgesJson({ edges: [good], features: [feature] }))?.edges).toEqual([good])
+    const badEdges: unknown[] = [
+      'x',
+      null,
+      { ...good, from: 1 },
+      { ...good, kinds: ['type', 'nonsense'] },
+      { ...good, kinds: ['nonsense'] },
+      { ...good, kinds: [] },
+      { ...good, kinds: ['type', 7] },
+      { ...good, via: 'x' },
+      { ...good, proof: 3 },
+      { from: 'a', to: 'b' },
+    ]
+    for (const bad of badEdges) expect(parseEdgesFile(edgesJson({ edges: [good, bad] }))).toBe(null)
+    const badFeatures: unknown[] = [null, { ...feature, slug: 7 }, { ...feature, role: 'boss' }, { ...feature, globs: 'src/**' }, { ...feature, fileCount: '3' }, { slug: 'a' }]
+    for (const bad of badFeatures) expect(parseEdgesFile(edgesJson({ features: [feature, bad] }))).toBe(null)
+    expect(parseEdgesFile(edgesJson({ commit: 7 }))).toBe(null)
+    // and the map says so instead of drawing what is left
+    const map = buildMap(INDEX, FEATURES, edgesJson({ edges: [good, { ...good, kinds: ['nonsense'] }] }))
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe('unreadable')
+  })
+
+  test('an existing edges.json that could not be read (empty text) is named, not passed over', () => {
+    const map = buildMap(INDEX, FEATURES, '')
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe('unreadable')
+  })
+
+  test('a link under "Intern" stays an edge beside a cross-cutting edge of the same pair', () => {
+    const features = { ...FEATURES, bestellung: '# Bestellung\n\n### Intern\n\n- [Protokoll](./protokoll.md)\n' }
+    const map = buildMap(INDEX, features, edgesJson())
+    expect(map.edges.filter(e => e.from === 'bestellung' && e.to === 'protokoll')).toEqual([
+      { from: 'bestellung', to: 'protokoll', kinds: ['cross'], via: ['TrailWriter'], proof: 'src/order/place.ts:4', isVerified: true },
+      { from: 'bestellung', to: 'protokoll', kinds: [], via: [], proof: null, isVerified: false },
+    ])
+    expect(map.features[0]?.deps).toEqual(['lager', 'protokoll'])
+    // drawn as what it is: unverified, dotted
+    const lines = renderSvg(map, () => 'idle').source.match(/<line [^>]*>/g) ?? []
+    expect(lines.length).toBe(2)
+    expect(lines.filter(line => line.includes('stroke-dasharray="2 4"')).length).toBe(1)
+  })
+
+  test('codeSpan: no content leaves the code, whatever backticks it carries', () => {
+    expect(codeSpan('src/a.ts:3')).toBe('`src/a.ts:3`')
+    expect(codeSpan('a`b')).toBe('`` a`b ``')
+    expect(codeSpan('x` [klick](https://example.invalid) `y')).toBe('`` x` [klick](https://example.invalid) `y ``')
+    expect(codeSpan('a``b`c')).toBe('``` a``b`c ```')
+    expect(codeSpan('eins\nzwei\r\n# drei')).toBe('`eins zwei # drei`')
   })
 })
 

@@ -2,11 +2,13 @@
 // Aufruf: node --test mapper/scripts/edges.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
+
+import { anchorsOf, renderPage } from './map-page.mjs'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'edges.mjs')
 
@@ -213,5 +215,134 @@ describe('edges.mjs', () => {
     assert.equal(ran.status, 2)
     assert.equal(existsSync(edgesPath()), false)
     writeFileSync(index, INDEX)
+  })
+})
+
+// Aus dem Review: was beim Schreiben, Zählen und Prüfen schiefgehen kann.
+describe('edges.mjs, the ways it must not fail', () => {
+  const index = () => join(repo, 'docs/blueprints/INDEX.md')
+
+  test('a file waiting under the old temporary name is left alone', () => {
+    const old = `${edgesPath()}.tmp`
+    writeFileSync(old, 'keep')
+    const ran = run('--html')
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.equal(readFileSync(old, 'utf8'), 'keep')
+    rmSync(old)
+    const left = readdirSync(dirname(edgesPath())).filter(name => name.endsWith('.tmp'))
+    assert.deepEqual(left, [], 'no staging file stays behind')
+  })
+
+  test('a symlink under the old temporary name does not lead the write into a source file', t => {
+    const old = `${edgesPath()}.tmp`
+    const target = join(repo, 'src/stock/shelf.ts')
+    try {
+      symlinkSync(target, old)
+    } catch (error) {
+      t.skip(`no symlinks here (${error.code})`)
+      return
+    }
+    const ran = run('--write')
+    rmSync(old)
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.equal(readFileSync(target, 'utf8'), FILES['src/stock/shelf.ts'])
+  })
+
+  test('when map.html cannot be written, edges.json stays as it was: both from one run or neither', () => {
+    run('--write')
+    const before = readFileSync(edgesPath())
+    writeFileSync(join(repo, 'src/order/place.ts'), `${FILES['src/order/place.ts']}export class Fresh {}\n`)
+    rmSync(mapPath(), { force: true })
+    mkdirSync(mapPath())
+    const ran = run('--html')
+    rmSync(mapPath(), { recursive: true })
+    writeFileSync(join(repo, 'src/order/place.ts'), FILES['src/order/place.ts'])
+    assert.notEqual(ran.status, 0)
+    assert.match(ran.stderr, /Nichts geschrieben/)
+    assert.ok(before.equals(readFileSync(edgesPath())))
+  })
+
+  test('--check names a map.html that does not come from the edges.json beside it', () => {
+    run('--html')
+    assert.doesNotMatch(run('--check').stdout, /map\.html/)
+    writeFileSync(mapPath(), readFileSync(mapPath(), 'utf8').replace('Nimmt Bestellungen an', 'Etwas Altes'))
+    assert.match(run('--check').stdout, /map\.html passt nicht zu edges\.json/)
+    run('--html')
+  })
+
+  test('a file name outside ASCII is counted like any other', () => {
+    const path = join(repo, 'src/stock/größe.ts')
+    writeFileSync(path, 'export const size = 1\n')
+    run('--write')
+    rmSync(path)
+    assert.equal(readEdges().features[1].fileCount, 2)
+  })
+
+  test('a source file in a new, untracked folder makes isDirty true', () => {
+    run('--write')
+    assert.equal(readEdges().isDirty, false)
+    mkdirSync(join(repo, 'src/stock/neu'))
+    writeFileSync(join(repo, 'src/stock/neu/extra.ts'), 'export const extra = 1\n')
+    run('--write')
+    rmSync(join(repo, 'src/stock/neu'), { recursive: true })
+    assert.equal(readEdges().isDirty, true)
+    run('--write')
+  })
+
+  test('an empty "## Features" does not make the next table of links the feature list', () => {
+    const cut = INDEX.replace(/\| Feature \| Kurzbeschreibung[\s\S]*?(?=\n## Zuordnung)/, '')
+    assert.match(cut, /## Features\n\n\n## Zuordnung/)
+    writeFileSync(index(), cut)
+    const ran = run('--write')
+    writeFileSync(index(), INDEX)
+    assert.equal(ran.status, 2)
+    assert.match(ran.stderr, /Keine Feature-Tabelle/)
+  })
+
+  test('a slug that is a path ends the run with 2 before anything is read or written', () => {
+    writeFileSync(index(), INDEX.replace('[lager.md](./lager.md)', '[lager.md](./../../README.md)'))
+    const ran = run('--check', '--write')
+    writeFileSync(index(), INDEX)
+    assert.equal(ran.status, 2)
+    assert.match(ran.stderr, /Ungültiger Feature-Slug/)
+  })
+
+  test('the output is whole on a pipe, also when it is larger than a pipe buffer', () => {
+    const many = Array.from({ length: 400 }, (_, i) => `| Füller ${i} | ${'x'.repeat(300)} | [f${i}.md](./f${i}.md) |`).join('\n')
+    writeFileSync(index(), INDEX.replace('\n## Zuordnung', `${many}\n\n## Zuordnung`))
+    const ran = run('--fragment')
+    writeFileSync(index(), INDEX)
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.ok(ran.stdout.length > 120000)
+    assert.ok(ran.stdout.trimEnd().endsWith('</script>'))
+  })
+})
+
+describe('the anchors of the page', () => {
+  test('one anchor per feature: case stays, and two slugs never share one', () => {
+    const anchors = anchorsOf(['API', 'api', 'a.b', 'a-b', 'a_b', 'f-a-b'])
+    assert.equal(anchors.API, 'f-API')
+    assert.equal(anchors.api, 'f-api')
+    assert.equal(anchors['a.b'], 'f-a-b')
+    assert.equal(anchors['a-b'], 'f-a-b-2')
+    assert.equal(anchors['a_b'], 'f-a-b-3')
+    assert.equal(new Set(Object.values(anchors)).size, 6)
+    for (const anchor of Object.values(anchors)) assert.match(anchor, /^[A-Za-z0-9-]+$/)
+  })
+
+  test('the page carries the same function, and its script parses', () => {
+    const html = renderPage({ schema: 1, generator: 't', commit: null, isDirty: false, lang: 'de', features: [], edges: [], unassigned: [], doubled: [] })
+    const script = /<script>([\s\S]*?)<\/script>/.exec(html)[1]
+    assert.ok(script.startsWith('function anchorsOf('))
+    assert.doesNotThrow(() => new Function(`return function(){${script}}`))
+    assert.equal(html.includes('\r'), false)
+  })
+
+  test('each kind of edge has its own stroke', () => {
+    const html = renderPage({ schema: 1, generator: 't', commit: null, isDirty: false, lang: 'de', features: [], edges: [], unassigned: [], doubled: [] })
+    const dash = /DASH = (\{[^}]*\})/.exec(html)?.[1] ?? ''
+    const strokes = [...dash.matchAll(/(\w+): '([^']*)'/g)].map(([, kind, stroke]) => [kind, stroke])
+    assert.deepEqual(strokes.map(([kind]) => kind), ['build', 'type', 'runtime', 'http', 'cross'])
+    assert.equal(new Set(strokes.map(([, stroke]) => stroke)).size, 5)
   })
 })

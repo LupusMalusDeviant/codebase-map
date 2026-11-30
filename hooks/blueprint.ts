@@ -128,45 +128,48 @@ export const parseConfluence = (index: string) => ({
 const KINDS: EdgeKind[] = ['build', 'type', 'runtime', 'http', 'cross']
 const ROLES: FeatureRole[] = ['domain', 'contract', 'cross']
 
-const texts = (value: unknown): string[] =>
-  Array.isArray(value) ? value.filter((one): one is string => typeof one === 'string') : []
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(one => typeof one === 'string')
 
-// edges.json lesen; null bei allem, was nicht Schema 1 ist. Einzelne schiefe Einträge fallen heraus, der Rest gilt.
+// edges.json lesen; null bei allem, was nicht genau Schema 1 ist. Ein einziger schiefer Eintrag macht die ganze
+// Datei ungültig: stillschweigend ausgelassene Kanten sähen aus wie "keine Abhängigkeit", und darauf verlässt
+// sich, wer wissen will, was eine Änderung nicht berührt.
 export const parseEdgesFile = (text: string | null | undefined): Pick<EdgesFile, 'commit' | 'features' | 'edges'> | null => {
   if (text === null || text === undefined) return null
-  let raw: unknown
+  let file: unknown
   try {
-    raw = JSON.parse(text)
+    file = JSON.parse(text)
   } catch {
     return null
   }
-  if (typeof raw !== 'object' || raw === null) return null
-  const file = raw as Record<string, unknown>
-  if (file.schema !== 1 || !Array.isArray(file.edges) || !Array.isArray(file.features)) return null
-  const features = (file.features as Record<string, unknown>[]).flatMap(f =>
-    typeof f === 'object' && f !== null && typeof f.slug === 'string'
-      ? [{
-          slug: f.slug,
-          name: typeof f.name === 'string' ? f.name : f.slug,
-          summary: typeof f.summary === 'string' ? f.summary : '',
-          role: ROLES.find(role => role === f.role) ?? 'domain',
-          globs: texts(f.globs),
-          fileCount: typeof f.fileCount === 'number' ? f.fileCount : 0,
-        }]
-      : [],
-  )
-  const edges = (file.edges as Record<string, unknown>[]).flatMap(e =>
-    typeof e === 'object' && e !== null && typeof e.from === 'string' && typeof e.to === 'string'
-      ? [{
-          from: e.from,
-          to: e.to,
-          kinds: KINDS.filter(kind => texts(e.kinds).includes(kind)),
-          via: texts(e.via).slice(0, 5),
-          proof: typeof e.proof === 'string' ? e.proof : '',
-        }]
-      : [],
-  )
-  return { commit: typeof file.commit === 'string' ? file.commit.toLowerCase() : null, features, edges }
+  if (!isRecord(file) || file.schema !== 1 || !Array.isArray(file.edges) || !Array.isArray(file.features)) return null
+  if (file.commit !== null && typeof file.commit !== 'string') return null
+  const features: EdgesFile['features'] = []
+  for (const f of file.features as unknown[]) {
+    const role = isRecord(f) ? ROLES.find(one => one === f.role) : undefined
+    if (!isRecord(f) || typeof f.slug !== 'string' || f.slug === '' || typeof f.name !== 'string' || typeof f.summary !== 'string') return null
+    if (role === undefined || !isTexts(f.globs) || typeof f.fileCount !== 'number') return null
+    features.push({ slug: f.slug, name: f.name, summary: f.summary, role, globs: f.globs, fileCount: f.fileCount })
+  }
+  const edges: EdgesFile['edges'] = []
+  for (const e of file.edges as unknown[]) {
+    if (!isRecord(e) || typeof e.from !== 'string' || typeof e.to !== 'string' || typeof e.proof !== 'string') return null
+    if (!isTexts(e.kinds) || e.kinds.length === 0 || !isTexts(e.via)) return null
+    const kinds = KINDS.filter(kind => (e.kinds as string[]).includes(kind))
+    // Eine unbekannte Art ist ein Schemafehler, keine Kante ohne Art.
+    if (kinds.length !== new Set(e.kinds).size) return null
+    edges.push({ from: e.from, to: e.to, kinds, via: e.via.slice(0, 5), proof: e.proof })
+  }
+  return { commit: file.commit === null ? null : file.commit.toLowerCase(), features, edges }
+}
+
+// Text als Markdown-Code, den kein Inhalt verlassen kann: der Zaun ist länger als jede Backtick-Folge im Text.
+export const codeSpan = (text: string): string => {
+  const flat = text.replace(/[\r\n]+/g, ' ')
+  const longest = Math.max(0, ...[...flat.matchAll(/`+/g)].map(([run]) => run.length))
+  const fence = '`'.repeat(longest + 1)
+  return longest === 0 ? `${fence}${flat}${fence}` : `${fence} ${flat} ${fence}`
 }
 
 // Reine Querschnitt-Kanten stehen nur im Detail, nicht in der Zeichnung.
@@ -183,7 +186,9 @@ export const buildMap = (index: string, features: Record<string, string>, edgesT
           .filter(e => known.has(e.from) && known.has(e.to) && e.from !== e.to)
           .map(e => ({ ...e, proof: e.proof === '' ? null : e.proof, isVerified: true }))
       : parseIndexEdges(index, rows).map(([from, to]) => ({ from, to, kinds: [], via: [], proof: null, isVerified: false }))
-  const has = new Set(edges.map(e => `${e.from}>${e.to}`))
+  // Nur gezeichnete Kanten verdrängen einen Link: neben einer reinen Querschnitt-Kante bleibt er stehen,
+  // sonst verlöre das Feature eine Abhängigkeit, die die Karte bisher gezeigt hat.
+  const has = new Set(edges.filter(isDrawn).map(e => `${e.from}>${e.to}`))
   // Links im Abschnitt "Intern" der Feature-Dateien zählen weiter, als unbelegte Kante.
   for (const row of rows) {
     for (const to of parseFeatureDeps(features[row.slug] ?? '')) {

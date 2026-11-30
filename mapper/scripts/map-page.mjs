@@ -87,6 +87,23 @@ body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 syste
 @media (prefers-reduced-motion: no-preference) { .cm-node { transition: opacity 0.12s; } }
 `
 
+// Der Anker je Feature, "f-<slug>": nur Buchstaben, Ziffern und Bindestriche, Gross und Klein bleiben.
+// Fallen zwei Slugs auf denselben Anker ("a.b" und "a-b"), bekommt der spätere eine Nummer angehängt;
+// so öffnet ein Anker immer genau das Feature, für das er vergeben wurde.
+// Steht hier als eigene Funktion: die Seite bekommt ihren Quelltext, die Tests rufen sie direkt auf.
+export function anchorsOf(slugs) {
+  const taken = new Set()
+  const anchors = {}
+  for (const slug of slugs) {
+    const base = `f-${String(slug).replace(/[^A-Za-z0-9-]/g, '-')}`
+    let anchor = base
+    for (let n = 2; taken.has(anchor); n++) anchor = `${base}-${n}`
+    taken.add(anchor)
+    anchors[slug] = anchor
+  }
+  return anchors
+}
+
 // Läuft im Browser. Steht hier als Funktion, damit sie geprüft und formatiert wird wie der Rest;
 // in die Seite kommt ihr Quelltext. Sie benutzt nichts von aussen.
 function client() {
@@ -119,12 +136,14 @@ function client() {
       }
   const KINDS = ['build', 'type', 'runtime', 'http', 'cross']
   const ROLES = ['domain', 'contract', 'cross']
-  const DASH = { build: '', type: '', runtime: '7 4', http: '7 3 2 3', cross: '2 4' }
+  // Je Art ein eigenes Muster, damit nichts allein an der Farbe hängt: Build durchgezogen, Typ lang gestrichelt.
+  const DASH = { build: '', type: '14 4', runtime: '6 4', http: '8 3 2 3', cross: '2 4' }
   const NS = 'http://www.w3.org/2000/svg'
   const features = data.features
   const edges = data.edges
   const bySlug = new Map(features.map(f => [f.slug, f]))
-  const anchorOf = slug => `f-${slug.toLowerCase().replace(/[^a-z0-9-]/g, '-')}`
+  const anchors = anchorsOf(features.map(f => f.slug))
+  const anchorOf = slug => anchors[slug]
   const isTooBig = features.length > Number(root.dataset.maxFeatures) || edges.length > Number(root.dataset.maxEdges)
 
   const state = { selected: null, query: '', kinds: new Set(['build', 'type', 'runtime', 'http']), scale: 1 }
@@ -419,6 +438,8 @@ function client() {
   fromHash()
 }
 
+const lf = text => text.replace(/\r\n?/g, '\n')
+
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
 // JSON so einbetten, dass kein Inhalt das Skript-Element beenden oder als HTML gelesen werden kann.
@@ -429,12 +450,13 @@ export const renderPage = (file, { fragment = false } = {}) => {
   const top = [
     `<title>${escapeHtml(title)}</title>`,
     '<meta name="claude:viewport-fit-sides" content="cover">',
-    `<style>${STYLE}</style>`,
+    `<style>${lf(STYLE)}</style>`,
   ].join('\n')
   const body = [
     `<main class="cm" id="cm" data-fragment="${fragment ? '1' : '0'}" data-max-features="${MAX_FEATURES}" data-max-edges="${MAX_EDGES}"></main>`,
     `<script type="application/json" id="cm-data">${embed(file)}</script>`,
-    `<script>(${client.toString()})()</script>`,
+    // Der Quelltext der Funktionen, auf \n gebracht: ein Auschecken mit CRLF darf die Seite nicht ändern.
+    `<script>${lf(anchorsOf.toString())}\n(${lf(client.toString())})()</script>`,
   ].join('\n')
   if (fragment) return `${top}\n${body}\n`
   return [

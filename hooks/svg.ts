@@ -1,4 +1,5 @@
 import type { MapData } from '../types'
+import { isDrawn } from './blueprint'
 
 export type NodeState = 'active' | 'touched' | 'selected' | 'idle'
 
@@ -49,7 +50,8 @@ const wrap = (row: string[]): string[][] => {
 
 // Gestrichelt: belegte Kante nur zur Laufzeit oder über HTTP. Gepunktet: unbelegt, neben belegten aus edges.json.
 const dashOf = (map: MapData, from: string, to: string) => {
-  const edge = (map.edges ?? []).find(one => one.from === from && one.to === to)
+  // Die gezeichnete Kante: neben einer reinen Querschnitt-Kante kann ein unbelegter Link desselben Paars stehen.
+  const edge = (map.edges ?? []).find(one => one.from === from && one.to === to && isDrawn(one))
   if (edge === undefined || map.source !== 'json') return ''
   if (!edge.isVerified) return ' stroke-dasharray="2 4"'
   const drawn = edge.kinds.filter(kind => kind !== 'cross')

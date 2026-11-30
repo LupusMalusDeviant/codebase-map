@@ -186,13 +186,13 @@ On yes, read `references/confluence-publishing.md` and follow it. The backend is
 
 Only when the user asks for it ("share the blueprint map as an artifact", "teile die Karte des Blueprints als Artefakt", `/codebase-map share`), never automatic, and only where this session has a tool that publishes an artifact page. Without one, say so and point to `docs/blueprints/map.html`.
 
-1. Run the same blocking privacy and secrets check as for Confluence (`references/confluence-publishing.md`) over `INDEX.md` and `edges.json`: the page carries feature names, summaries, identifiers, routes and file paths. Any hit stops the run.
-2. Produce the page in the form an artifact needs, without the document frame, and save it to a temporary file outside the repo:
+1. Produce the page first, in the form an artifact needs, without the document frame, and save it to a temporary file outside the repo:
    ```bash
    node "<mapper-dir>/scripts/edges.mjs" "<repo-root>" --lang de --fragment > "<temp-dir>/codebase-map.html"
    ```
-   `--fragment` prints to stdout and writes nothing into the repo. Do not publish `map.html` itself: it carries its own `<html>` frame, which an artifact adds on its own.
-3. Read the temporary file, then publish it as a private artifact and give the user the link. Republish to the same artifact on later runs instead of creating a new one.
+   `--fragment` prints to stdout and writes nothing into the repo. A non-zero exit or an empty file stops the run. Do not publish `map.html` itself: it carries its own `<html>` frame, which an artifact adds on its own.
+2. Read that temporary file and run the same blocking privacy and secrets check as for Confluence (`references/confluence-publishing.md`) over **its** content, above all the data block `<script type="application/json" id="cm-data">`: feature names, summaries, identifiers, routes and file paths. Check this file and nothing in its place: `--fragment` extracts from the working tree as it is now, so a stored `edges.json` or `map.html` may hold other data than the page that goes out. Any hit stops the run and the temporary file is deleted.
+3. Publish exactly the file that was checked, unchanged, as a private artifact and give the user the link. Never run `--fragment` again between the check and the publish; a new run needs a new check. Republish to the same artifact on later runs instead of creating a new one.
 
 The published page has no link back to the feature files and no live highlighting; it is the map only.
 

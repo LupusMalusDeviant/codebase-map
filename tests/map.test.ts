@@ -3,7 +3,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 // Windows makes /w X:\w: compare paths without drive and backslashes
 const norm = (p: unknown) => String(p).split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
 
-const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>) => {
+const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>, locked: string[] = []) => {
   mock.clock(on)
   mock.store(on)
   const held = new Map<string, unknown>()
@@ -22,7 +22,8 @@ const boot = async ($: any, on: any, files: Record<string, string>, writes: Reco
   on('session.cwd', () => ({ value: '/w' }))
   on('session.root', () => ({ value: '/w' }))
   on('fs.exists', (_$: any, e: any) => ({ value: norm(e.path) in files }))
-  on('fs.read', (_$: any, e: any) => (norm(e.path) in files ? { value: files[norm(e.path)] } : { deny: 'none' }))
+  // locked: there, but reading is refused
+  on('fs.read', (_$: any, e: any) => (norm(e.path) in files && !locked.includes(norm(e.path)) ? { value: files[norm(e.path)] } : { deny: 'none' }))
   on('fs.write', (_$: any, e: any) => {
     files[norm(e.path)] = e.text
     return { value: undefined }
@@ -79,6 +80,18 @@ describe('Codebase Map', () => {
     expect(map.features.map((f: any) => f.slug)).toEqual(['alpha', 'beta'])
     expect(map.features[0].deps).toEqual(['beta'])
     expect(map.edges).toEqual([{ from: 'alpha', to: 'beta', kinds: ['build'], via: [], proof: 'package.json', isVerified: true }])
+  })
+
+  test('an edges.json that is there but cannot be read is named: the map does not pretend it was never written', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+      '/w/docs/blueprints/edges.json': '{"schema":1,"commit":null,"features":[],"edges":[]}',
+    }
+    const held = await boot($, on, files, {}, ['/w/docs/blueprints/edges.json'])
+    const map = held.get('map') as any
+    expect(map.source).toBe('mermaid')
+    expect(map.note).toBe('unreadable')
   })
 
   test('map.html beside the INDEX is noticed; /codebase-map share prepares a prompt the mapper hint recognises', async ($: any, on: any) => {
