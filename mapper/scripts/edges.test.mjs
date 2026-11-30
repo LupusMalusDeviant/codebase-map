@@ -1028,6 +1028,48 @@ describe('shipped libraries and the name of the folder (found on a real repo)', 
   })
 })
 
+describe('the blueprint folder, wherever it lies and however it is named', () => {
+  test('an INDEX in the repo root, called from elsewhere: the outputs land beside it, nothing in the caller\'s folder', t => {
+    const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' }, '.')
+    const caller = mkdtempSync(join(tmpdir(), 'edges-caller-'))
+    t.after(() => rmSync(caller, { recursive: true, force: true }))
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', 'INDEX.md', '--html'], { encoding: 'utf8', cwd: caller })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(readdirSync(caller), [])
+    assert.ok(existsSync(join(root, 'edges.json')) && existsSync(join(root, 'map.html')))
+  })
+
+  test('--check: a name that stands only in the blueprint itself is reported', t => {
+    const { root } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'docs/blueprints/docs.md': '# docs\n\nUses `RemovedService` and `Alpha`.\n',
+    })
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--check'], { encoding: 'utf8' })
+    assert.match(ran.stdout, /Bezeichner nicht im Code: RemovedService/)
+    assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: Alpha/)
+  })
+
+  test('--check: a folder that only begins like the blueprint folder is ordinary text of the repo', t => {
+    const { root } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'docs/blueprints/docs.md': '# docs\n\nUses `KeptService`.\n',
+      'docs/blueprints-notes/plan.md': 'KeptService stays for now.\n',
+    })
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--check'], { encoding: 'utf8' })
+    assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: KeptService/)
+  })
+
+  test('Windows: the drive letter in another case is the same drive, the outputs are written', t => {
+    if (process.platform !== 'win32') { t.skip('drive letters are a Windows matter'); return }
+    const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' })
+    const letter = root[0] === root[0].toLowerCase() ? root[0].toUpperCase() : root[0].toLowerCase()
+    const index = `${letter}${root.slice(1)}\\docs\\blueprints\\INDEX.md`
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', index, '--html'], { encoding: 'utf8' })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.ok(existsSync(join(root, 'docs/blueprints/edges.json')))
+  })
+})
+
 describe('inside the repo or not', () => {
   const win = (root, target) => isWithinBy('\\', root, target)
   const unix = (root, target) => isWithinBy('/', root, target)

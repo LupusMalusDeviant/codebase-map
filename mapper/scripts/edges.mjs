@@ -4,7 +4,7 @@
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 
 import { codeOnly, langOf } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
@@ -69,7 +69,7 @@ if (!existsSync(indexPath)) {
 if (givenIndex === null) {
   let isInside = false
   try {
-    isInside = isWithin(realpathSync(resolve(repo)), realpathSync(indexPath))
+    isInside = isWithin(realpathSync.native(resolve(repo)), realpathSync.native(indexPath))
   } catch {}
   if (!isInside) {
     console.error(`Der INDEX liegt nicht im Repo (Symlink?): ${indexPath}\nNichts gelesen. Mit --index <pfad> lässt sich ein INDEX ausserhalb ausdrücklich angeben.`)
@@ -77,7 +77,12 @@ if (givenIndex === null) {
   }
 }
 const warnings = []
-const blueprintDir = indexPath.replace(/[\\/][^\\/]+$/, '')
+// dirname, nicht "alles vor dem letzten Trennzeichen": zu "/INDEX.md" gehört "/", nicht der leere Pfad, der beim
+// Schreiben der Ordner des Aufrufers wäre.
+const blueprintDir = dirname(indexPath)
+// Der Blueprint-Ordner relativ zum Repo, wie git Pfade schreibt; leer, wenn er das Repo selbst ist.
+const blueprintRel = relative(resolve(repo), blueprintDir).split(sep).join('/')
+const isBlueprintFile = path => (blueprintRel === '' ? !path.includes('/') : path === blueprintRel || path.startsWith(`${blueprintRel}/`))
 
 const SOURCE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt)$/i
 const TEST = /(^|\/)(tests?|__tests__|spec|testing|mocks?|fakes?)\/|\.(test|spec)\.\w+$|_test\.go$|(^|\/)test_[^/]*\.py$|Tests?\.cs$|\.Tests?\//i
@@ -459,7 +464,7 @@ const writeAll = outputs => {
   // Geschrieben wird nur in einen Ordner, der wirklich im Repo liegt (auch nach Auflösen von Symlinks).
   const inside = (() => {
     try {
-      return isWithin(realpathSync(resolve(repo)), realpathSync(blueprintDir))
+      return isWithin(realpathSync.native(resolve(repo)), realpathSync.native(blueprintDir))
     } catch { return false }
   })()
   if (!inside) fail(`Der Blueprint-Ordner liegt nicht im Repo: ${blueprintDir}. Nichts geschrieben.`)
@@ -574,7 +579,7 @@ function checkBlueprints() {
   const TEXT_FILE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt|csproj|fsproj|props|targets|json|ya?ml|toml|xml|config|sh|ps1|conf|env|example|sql|html|css|md)$|(^|\/)(Dockerfile[^/]*|Makefile|\.env[^/]*)$/i
   for (const path of tracked) {
     for (const part of path.split('/')) tokens.add(part.replace(/\..*$/, ''))
-    if (!TEXT_FILE.test(path) || SKIP.test(path) || path.startsWith(blueprintDir.slice(resolve(repo).length + 1).replace(/\\/g, '/'))) continue
+    if (!TEXT_FILE.test(path) || SKIP.test(path) || isBlueprintFile(path)) continue
     try { for (const m of readFileSync(join(repo, path), 'utf8').matchAll(/\b[A-Za-z_]\w{2,}\b/g)) tokens.add(m[0]) } catch {}
   }
   for (const f of features) {
