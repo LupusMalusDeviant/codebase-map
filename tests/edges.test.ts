@@ -129,6 +129,28 @@ describe('edges.json in the map', () => {
     const badFeatures: unknown[] = [null, { ...feature, slug: 7 }, { ...feature, role: 'boss' }, { ...feature, globs: 'src/**' }, { ...feature, fileCount: '3' }, { slug: 'a' }]
     for (const bad of badFeatures) expect(parseEdgesFile(edgesJson({ features: [feature, bad] }))).toBe(null)
     expect(parseEdgesFile(edgesJson({ commit: 7 }))).toBe(null)
+    // the head counts too: a file without it is not from edges.mjs, or cut off
+    const heads: Record<string, unknown>[] = [
+      { generator: undefined },
+      { generator: 7 },
+      { isDirty: undefined },
+      { isDirty: 'no' },
+      { lang: undefined },
+      { lang: 'fr' },
+      { unassigned: undefined },
+      { unassigned: 'src/a.ts' },
+      { unassigned: [7] },
+      { doubled: undefined },
+      { doubled: Array.from({ length: 201 }, (_, i) => `f${i}.ts`) },
+      { commit: undefined },
+    ]
+    for (const head of heads) expect(parseEdgesFile(edgesJson(head))).toBe(null)
+    expect(parseEdgesFile('{"schema":1,"commit":null,"features":[],"edges":[]}')).toBe(null)
+    // and the limits of the schema
+    expect(parseEdgesFile(edgesJson({ edges: [{ ...good, via: ['a', 'b', 'c', 'd', 'e'] }] }))?.edges.length).toBe(1)
+    expect(parseEdgesFile(edgesJson({ edges: [{ ...good, via: ['a', 'b', 'c', 'd', 'e', 'f'] }] }))).toBe(null)
+    expect(parseEdgesFile(edgesJson({ features: [{ ...feature, fileCount: 1.5 }] }))).toBe(null)
+    expect(parseEdgesFile(edgesJson({ features: [{ ...feature, fileCount: -1 }] }))).toBe(null)
     // and the map says so instead of drawing what is left
     const map = buildMap(INDEX, FEATURES, edgesJson({ edges: [good, { ...good, kinds: ['nonsense'] }] }))
     expect(map.source).toBe('mermaid')

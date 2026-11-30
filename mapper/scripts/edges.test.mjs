@@ -2,13 +2,14 @@
 // Aufruf: node --test mapper/scripts/edges.test.mjs
 import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { anchorsOf, renderPage } from './map-page.mjs'
+import { writeOutputs } from './write-outputs.mjs'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'edges.mjs')
 
@@ -307,6 +308,67 @@ describe('edges.mjs, the ways it must not fail', () => {
     assert.match(ran.stderr, /Ungültiger Feature-Slug/)
   })
 
+  test('a row whose link is no "./<slug>.md" ends the run with 2 instead of dropping the feature', () => {
+    for (const target of ['./bad name.md', './.md', 'lager.md', './lager.txt']) {
+      rmSync(edgesPath(), { force: true })
+      writeFileSync(index(), INDEX.replace('[lager.md](./lager.md) |\n| Protokoll', `[lager.md](${target}) |\n| Protokoll`))
+      const ran = run('--write')
+      writeFileSync(index(), INDEX)
+      assert.equal(ran.status, 2, target)
+      assert.match(ran.stderr, /Ungültiger (Link|Feature-Slug)/, target)
+      assert.equal(existsSync(edgesPath()), false, target)
+    }
+    run('--write')
+  })
+
+  // Ein Ordner-Symlink; unter Windows eine Junction, die ohne besondere Rechte geht.
+  const linkDir = (target, path) => symlinkSync(target, path, process.platform === 'win32' ? 'junction' : 'dir')
+
+  test('a blueprint folder behind a symlink is not written into: map.html of the application stays', t => {
+    const web = join(repo, 'web')
+    mkdirSync(web)
+    writeFileSync(join(web, 'INDEX.md'), INDEX)
+    writeFileSync(join(web, 'map.html'), 'the application')
+    const link = join(repo, 'docs/linked')
+    try {
+      linkDir(web, link)
+    } catch (error) {
+      rmSync(web, { recursive: true })
+      t.skip(`no symlinks here (${error.code})`)
+      return
+    }
+    const ran = run('--index', 'docs/linked/INDEX.md', '--html')
+    const page = readFileSync(join(web, 'map.html'), 'utf8')
+    const wrote = existsSync(join(web, 'edges.json'))
+    rmSync(link, { recursive: true })
+    rmSync(web, { recursive: true })
+    assert.equal(ran.status, 2)
+    assert.match(ran.stderr, /hinter einem Symlink/)
+    assert.equal(page, 'the application')
+    assert.equal(wrote, false)
+  })
+
+  test('source files behind a linked folder are not read', t => {
+    const outside = mkdtempSync(join(tmpdir(), 'edges-outside-'))
+    writeFileSync(join(outside, 'secret.ts'), 'export class OutsideSecret {}\n')
+    const link = join(repo, 'src/stock/extern')
+    try {
+      linkDir(outside, link)
+    } catch (error) {
+      rmSync(outside, { recursive: true })
+      t.skip(`no symlinks here (${error.code})`)
+      return
+    }
+    const ran = run('--write')
+    const file = readEdges()
+    rmSync(link, { recursive: true })
+    rmSync(outside, { recursive: true })
+    run('--write')
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.equal(file.features[1].fileCount, 1)
+    assert.doesNotMatch(JSON.stringify(file), /secret\.ts|OutsideSecret/)
+  })
+
   test('the output is whole on a pipe, also when it is larger than a pipe buffer', () => {
     const many = Array.from({ length: 400 }, (_, i) => `| Füller ${i} | ${'x'.repeat(300)} | [f${i}.md](./f${i}.md) |`).join('\n')
     writeFileSync(index(), INDEX.replace('\n## Zuordnung', `${many}\n\n## Zuordnung`))
@@ -315,6 +377,63 @@ describe('edges.mjs, the ways it must not fail', () => {
     assert.equal(ran.status, 0, ran.stderr)
     assert.ok(ran.stdout.length > 120000)
     assert.ok(ran.stdout.trimEnd().endsWith('</script>'))
+  })
+})
+
+describe('writeOutputs: all new or all as before', () => {
+  let dir = ''
+  before(() => { dir = mkdtempSync(join(tmpdir(), 'edges-write-')) })
+  after(() => rmSync(dir, { recursive: true, force: true }))
+  // das echte fs, nur das n-te Umbenennen scheitert
+  const failingAt = n => {
+    let calls = 0
+    return {
+      copyFileSync,
+      existsSync,
+      unlinkSync,
+      writeFileSync,
+      renameSync: (from, to) => {
+        calls++
+        if (calls === n) throw new Error('EBUSY: locked')
+        renameSync(from, to)
+      },
+    }
+  }
+  const names = () => readdirSync(dir).sort()
+
+  test('both targets are replaced when nothing fails, and nothing else stays behind', () => {
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    writeFileSync(a, 'old a')
+    writeOutputs([[a, 'new a'], [b, 'new b']])
+    assert.equal(readFileSync(a, 'utf8'), 'new a')
+    assert.equal(readFileSync(b, 'utf8'), 'new b')
+    assert.deepEqual(names(), ['a.json', 'b.html'])
+  })
+
+  test('the second rename fails: the first target is the old one again', () => {
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    writeFileSync(a, 'old a')
+    writeFileSync(b, 'old b')
+    assert.throws(() => writeOutputs([[a, 'newer a'], [b, 'newer b']], failingAt(2)), /EBUSY/)
+    assert.equal(readFileSync(a, 'utf8'), 'old a')
+    assert.equal(readFileSync(b, 'utf8'), 'old b')
+    assert.deepEqual(names(), ['a.json', 'b.html'])
+  })
+
+  test('the second rename fails and the first target did not exist before: it is gone again', () => {
+    const a = join(dir, 'fresh.json'), b = join(dir, 'b.html')
+    assert.throws(() => writeOutputs([[a, 'new'], [b, 'newer b']], failingAt(2)), /EBUSY/)
+    assert.equal(existsSync(a), false)
+    assert.equal(readFileSync(b, 'utf8'), 'old b')
+    assert.deepEqual(names(), ['a.json', 'b.html'])
+  })
+
+  test('the first rename fails: nothing was replaced', () => {
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    assert.throws(() => writeOutputs([[a, 'x'], [b, 'y']], failingAt(1)), /EBUSY/)
+    assert.equal(readFileSync(a, 'utf8'), 'old a')
+    assert.equal(readFileSync(b, 'utf8'), 'old b')
+    assert.deepEqual(names(), ['a.json', 'b.html'])
   })
 })
 

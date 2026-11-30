@@ -128,6 +128,9 @@ export const parseConfluence = (index: string) => ({
 const KINDS: EdgeKind[] = ['build', 'type', 'runtime', 'http', 'cross']
 const ROLES: FeatureRole[] = ['domain', 'contract', 'cross']
 
+// Die Grenzen des Schemas: so viel schreibt edges.mjs höchstens.
+const MAX_VIA = 5
+const MAX_LISTED = 200
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 const isTexts = (value: unknown): value is string[] => Array.isArray(value) && value.every(one => typeof one === 'string')
@@ -145,21 +148,24 @@ export const parseEdgesFile = (text: string | null | undefined): Pick<EdgesFile,
   }
   if (!isRecord(file) || file.schema !== 1 || !Array.isArray(file.edges) || !Array.isArray(file.features)) return null
   if (file.commit !== null && typeof file.commit !== 'string') return null
+  // Auch der Kopf muss stimmen: eine Datei, der Felder fehlen, stammt nicht von edges.mjs oder ist abgeschnitten.
+  if (typeof file.generator !== 'string' || typeof file.isDirty !== 'boolean' || (file.lang !== 'de' && file.lang !== 'en')) return null
+  if (!isTexts(file.unassigned) || !isTexts(file.doubled) || file.unassigned.length > MAX_LISTED || file.doubled.length > MAX_LISTED) return null
   const features: EdgesFile['features'] = []
   for (const f of file.features as unknown[]) {
     const role = isRecord(f) ? ROLES.find(one => one === f.role) : undefined
     if (!isRecord(f) || typeof f.slug !== 'string' || f.slug === '' || typeof f.name !== 'string' || typeof f.summary !== 'string') return null
-    if (role === undefined || !isTexts(f.globs) || typeof f.fileCount !== 'number') return null
+    if (role === undefined || !isTexts(f.globs) || !Number.isInteger(f.fileCount) || (f.fileCount as number) < 0) return null
     features.push({ slug: f.slug, name: f.name, summary: f.summary, role, globs: f.globs, fileCount: f.fileCount })
   }
   const edges: EdgesFile['edges'] = []
   for (const e of file.edges as unknown[]) {
     if (!isRecord(e) || typeof e.from !== 'string' || typeof e.to !== 'string' || typeof e.proof !== 'string') return null
-    if (!isTexts(e.kinds) || e.kinds.length === 0 || !isTexts(e.via)) return null
+    if (!isTexts(e.kinds) || e.kinds.length === 0 || !isTexts(e.via) || e.via.length > MAX_VIA) return null
     const kinds = KINDS.filter(kind => (e.kinds as string[]).includes(kind))
     // Eine unbekannte Art ist ein Schemafehler, keine Kante ohne Art.
     if (kinds.length !== new Set(e.kinds).size) return null
-    edges.push({ from: e.from, to: e.to, kinds, via: e.via.slice(0, 5), proof: e.proof })
+    edges.push({ from: e.from, to: e.to, kinds, via: e.via, proof: e.proof })
   }
   return { commit: file.commit === null ? null : file.commit.toLowerCase(), features, edges }
 }

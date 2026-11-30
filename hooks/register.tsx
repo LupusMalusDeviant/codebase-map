@@ -73,7 +73,10 @@ const loadMap = async ($: EngineInterface, root: string, index: string): Promise
   // edges.json ist die Quelle der Kanten; fehlt sie, liest buildMap den Mermaid-Block im INDEX.
   // Da, aber nicht lesbar (Zugriff verweigert): ein leerer Text, den buildMap als unlesbar meldet. null heisst "fehlt".
   const edgesPath = join(root, EDGES_PATH)
-  const edges = (await $.fs.exists(edgesPath).catch(() => false)) ? await $.fs.read(edgesPath).catch(() => '') : null
+  // Als fehlend gilt nur, was sicher nicht da ist: scheitert schon die Frage danach, wird gelesen, und ein
+  // gescheitertes Lesen heisst "unlesbar".
+  const isThere = await $.fs.exists(edgesPath).catch(() => null)
+  const edges = isThere === false ? null : await $.fs.read(edgesPath).catch(() => '')
   const hasPage = await $.fs.exists(join(root, PAGE_PATH)).catch(() => false)
   return { ...buildMap(index, features, edges), hasPage }
 }

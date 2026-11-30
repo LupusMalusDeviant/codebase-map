@@ -3,11 +3,11 @@
 // Aufruf:  node edges.mjs <repo> [--index docs/blueprints/INDEX.md] [--check] [--json] [--write] [--no-mermaid]
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
-import { randomBytes } from 'node:crypto'
-import { existsSync, lstatSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { join, resolve, sep } from 'node:path'
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { join, relative, resolve, sep } from 'node:path'
 
 import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
+import { writeOutputs } from './write-outputs.mjs'
 
 const GENERATOR = 'edges.mjs 0.5.0'
 
@@ -61,10 +61,22 @@ const sectionOf = (text, heading) => {
 const featureText = /^## Features\b/m.test(index) ? sectionOf(index, /^## Features\b/m) : index
 // Ein Slug ist ein Dateiname ohne Endung: kein Pfad, kein "..". Er wird zu einem Pfad im Blueprint-Ordner.
 const SLUG = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
+const hasFeatureSection = /^## Features\b/m.test(index)
 const features = []
-for (const [, name, summary, slug] of featureText.matchAll(/^\|\s*([^|\n]+?)\s*\|\s*([^|\n]*?)\s*\|[^|\n]*\]\(\.\/([^)\s]+?)\.md\)[^|\n]*\|/gm)) {
+// Zeile für Zeile: erst die Zeile der Tabelle erkennen (Name, Kurzbeschreibung, Link in der dritten Spalte),
+// dann den Slug prüfen. Ein Muster, das nur gültige Slugs fängt, liesse eine Zeile mit kaputtem Link still aus.
+for (const line of featureText.split('\n')) {
+  const row = /^\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|([^|]*)\|/.exec(line)
+  const target = row === null ? null : /\]\(([^)]*)\)/.exec(row[3])?.[1]
+  if (target === null || target === undefined) continue
+  const slug = /^\.\/(.*)\.md$/.exec(target.trim())?.[1]
+  if (slug === undefined) {
+    // Ohne "## Features" wird der ganze INDEX durchsucht; dort gehören fremde Links zu anderen Tabellen.
+    if (hasFeatureSection) fail(`Ungültiger Link in der Feature-Tabelle: "${target}". Erwartet wird "./<slug>.md".`)
+    continue
+  }
   if (!SLUG.test(slug) || slug.includes('..')) fail(`Ungültiger Feature-Slug im INDEX: "${slug}". Erlaubt sind Buchstaben, Ziffern, Punkt, Unterstrich und Bindestrich, ohne Pfad.`)
-  if (!features.some(f => f.slug === slug)) features.push({ name: name.trim(), summary: summary.trim(), slug })
+  if (!features.some(f => f.slug === slug)) features.push({ name: row[1].trim(), summary: row[2].trim(), slug })
 }
 const bySlug = new Map(features.map(f => [f.slug, f]))
 
@@ -107,10 +119,29 @@ const git = (...a) => execFileSync('git', a, { cwd: repo, encoding: 'utf8', maxB
 // -z: Namen roh und durch NUL getrennt, sonst setzt git Namen mit Umlauten in Anführungszeichen.
 // Nur gewöhnliche Dateien: ein Symlink könnte auf etwas ausserhalb des Repos zeigen.
 const isPlainAt = full => { try { return lstatSync(full).isFile() } catch { return false } }
-const isPlainFile = path => isPlainAt(join(repo, path))
+// Der erste Teil eines Pfads im Repo, der ein Symlink ist, sonst null. Ordner werden je Lauf nur einmal befragt.
+// withLast: auch den letzten Teil prüfen (für einen Ordner); sonst nur die Ordner über der Datei.
+const linkSeen = new Map()
+const isLink = rel => {
+  if (!linkSeen.has(rel)) {
+    let is = false
+    try { is = lstatSync(join(repo, rel)).isSymbolicLink() } catch {}
+    linkSeen.set(rel, is)
+  }
+  return linkSeen.get(rel)
+}
+function linkedPart(rel, withLast = false) {
+  const parts = rel.split('/').filter(Boolean)
+  for (let i = 1; i <= parts.length - (withLast ? 0 : 1); i++) {
+    const upTo = parts.slice(0, i).join('/')
+    if (isLink(upTo)) return upTo
+  }
+  return null
+}
+const isPlainFile = path => linkedPart(path) === null && isPlainAt(join(repo, path))
 const listed = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0').filter(Boolean)
 const tracked = listed.filter(isPlainFile)
-const linked = listed.filter(p => { try { return lstatSync(join(repo, p)).isSymbolicLink() } catch { return false } })
+const linked = listed.filter(p => linkedPart(p, true) !== null)
 if (linked.length) warnings.push(`${linked.length} Symlink(s) übergangen (z. B. ${linked[0]}): gelesen werden nur gewöhnliche Dateien im Repo.`)
 const sources = tracked.filter(p => SOURCE.test(p) && !TEST.test(p) && !SKIP.test(p))
 const owner = new Map()
@@ -371,21 +402,18 @@ const writeAll = outputs => {
     } catch { return false }
   })()
   if (!inside) fail(`Der Blueprint-Ordner liegt nicht im Repo: ${blueprintDir}. Nichts geschrieben.`)
+  // Auch kein Symlink auf dem Weg dorthin: er könnte auf einen anderen Ordner des Repos zeigen,
+  // und map.html landete dann auf einer gleichnamigen Datei der Anwendung.
+  const below = relative(resolve(repo), blueprintDir)
+  if (linkedPart(below.split(sep).join('/'), true) !== null) fail(`Der Blueprint-Ordner liegt hinter einem Symlink: ${blueprintDir}. Nichts geschrieben.`)
   for (const [path] of outputs) {
     let isDir = false
     try { isDir = lstatSync(path).isDirectory() } catch {}
     if (isDir) fail(`Ziel ist ein Ordner, keine Datei: ${path}. Nichts geschrieben.`)
   }
-  const staged = []
   try {
-    for (const [path, text] of outputs) {
-      const beside = `${path}.${randomBytes(6).toString('hex')}.tmp`
-      writeFileSync(beside, text, { encoding: 'utf8', flag: 'wx' })
-      staged.push([beside, path])
-    }
-    for (const [beside, path] of staged) renameSync(beside, path)
+    writeOutputs(outputs)
   } catch (error) {
-    for (const [beside] of staged) { try { unlinkSync(beside) } catch {} }
     console.error(`Schreiben fehlgeschlagen: ${error.message}`)
     process.exit(1)
   }
