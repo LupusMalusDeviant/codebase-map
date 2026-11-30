@@ -61,6 +61,47 @@ describe('Codebase Map', () => {
     expect(writes.map).toBeGreaterThan(first)
   })
 
+  test('edges.json beside the INDEX is read: the map names it as its source', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n| Beta | second | [beta.md](./beta.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+      '/w/docs/blueprints/beta.md': '# Beta\n',
+      '/w/docs/blueprints/edges.json': JSON.stringify({
+        schema: 1,
+        commit: null,
+        features: [],
+        edges: [{ from: 'alpha', to: 'beta', kinds: ['build'], via: [], proof: 'package.json' }],
+      }),
+    }
+    const held = await boot($, on, files, {})
+    const map = held.get('map') as any
+    expect(map.source).toBe('json')
+    expect(map.features.map((f: any) => f.slug)).toEqual(['alpha', 'beta'])
+    expect(map.features[0].deps).toEqual(['beta'])
+    expect(map.edges).toEqual([{ from: 'alpha', to: 'beta', kinds: ['build'], via: [], proof: 'package.json', isVerified: true }])
+  })
+
+  test('map.html beside the INDEX is noticed; /codebase-map share prepares a prompt the mapper hint recognises', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    let filled = ''
+    on('prompt.fill', (_$: any, e: any) => {
+      filled = e.text
+      return { isFilled: true }
+    })
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any).hasPage).toBe(false)
+    files['/w/docs/blueprints/map.html'] = '<!doctype html>'
+    await $.tool.call({ tool: 'Bash', command: 'ls' })
+    await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' })
+    expect((held.get('map') as any).hasPage).toBe(true)
+    await $.command.run({ command: 'codebase-map', args: 'share' })
+    expect(filled).toMatch(/blueprint/i)
+    expect(filled).toMatch(/artefakt|artifact/i)
+  })
+
   test('/codebase-map answers with its usage for an unknown argument', async ($: any, on: any) => {
     await boot($, on, {}, {})
     const r = await $.command.run({ command: 'codebase-map', args: 'nonsense' })

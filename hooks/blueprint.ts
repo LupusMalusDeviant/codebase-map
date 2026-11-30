@@ -1,7 +1,9 @@
-import type { MapData, MapFeature } from '../types'
+import type { EdgeKind, EdgesFile, FeatureRole, MapData, MapEdge, MapFeature } from '../types'
 
 export const BLUEPRINT_DIR = 'docs/blueprints'
 export const INDEX_PATH = `${BLUEPRINT_DIR}/INDEX.md`
+export const EDGES_PATH = `${BLUEPRINT_DIR}/edges.json`
+export const PAGE_PATH = `${BLUEPRINT_DIR}/map.html`
 
 // Eigene Ausgaben und der CLAUDE.md-Verweis zählen nicht als Code-Änderung.
 export const CODE_ONLY = [
@@ -123,20 +125,88 @@ export const parseConfluence = (index: string) => ({
   pageId: PAGE_ID.exec(index)?.[1] ?? null,
 })
 
-export const buildMap = (index: string, features: Record<string, string>): MapData => {
+const KINDS: EdgeKind[] = ['build', 'type', 'runtime', 'http', 'cross']
+const ROLES: FeatureRole[] = ['domain', 'contract', 'cross']
+
+const texts = (value: unknown): string[] =>
+  Array.isArray(value) ? value.filter((one): one is string => typeof one === 'string') : []
+
+// edges.json lesen; null bei allem, was nicht Schema 1 ist. Einzelne schiefe Einträge fallen heraus, der Rest gilt.
+export const parseEdgesFile = (text: string | null | undefined): Pick<EdgesFile, 'commit' | 'features' | 'edges'> | null => {
+  if (text === null || text === undefined) return null
+  let raw: unknown
+  try {
+    raw = JSON.parse(text)
+  } catch {
+    return null
+  }
+  if (typeof raw !== 'object' || raw === null) return null
+  const file = raw as Record<string, unknown>
+  if (file.schema !== 1 || !Array.isArray(file.edges) || !Array.isArray(file.features)) return null
+  const features = (file.features as Record<string, unknown>[]).flatMap(f =>
+    typeof f === 'object' && f !== null && typeof f.slug === 'string'
+      ? [{
+          slug: f.slug,
+          name: typeof f.name === 'string' ? f.name : f.slug,
+          summary: typeof f.summary === 'string' ? f.summary : '',
+          role: ROLES.find(role => role === f.role) ?? 'domain',
+          globs: texts(f.globs),
+          fileCount: typeof f.fileCount === 'number' ? f.fileCount : 0,
+        }]
+      : [],
+  )
+  const edges = (file.edges as Record<string, unknown>[]).flatMap(e =>
+    typeof e === 'object' && e !== null && typeof e.from === 'string' && typeof e.to === 'string'
+      ? [{
+          from: e.from,
+          to: e.to,
+          kinds: KINDS.filter(kind => texts(e.kinds).includes(kind)),
+          via: texts(e.via).slice(0, 5),
+          proof: typeof e.proof === 'string' ? e.proof : '',
+        }]
+      : [],
+  )
+  return { commit: typeof file.commit === 'string' ? file.commit.toLowerCase() : null, features, edges }
+}
+
+// Reine Querschnitt-Kanten stehen nur im Detail, nicht in der Zeichnung.
+export const isDrawn = (edge: MapEdge) => edge.kinds.length === 0 || edge.kinds.some(kind => kind !== 'cross')
+
+// Kanten aus edges.json, wenn die Datei lesbar ist; sonst aus dem Mermaid-Block im INDEX (ältere Blueprints).
+export const buildMap = (index: string, features: Record<string, string>, edgesText: string | null = null): MapData => {
   const rows = parseIndexRows(index)
-  const edges = parseIndexEdges(index, rows)
   const known = new Set(rows.map(row => row.slug))
-  const globs = parseIndexGlobs(index)
-  const list: MapFeature[] = rows.map(row => {
-    const text = features[row.slug] ?? ''
-    const deps = new Set([
-      ...edges.filter(([from]) => from === row.slug).map(([, to]) => to),
-      ...parseFeatureDeps(text).filter(slug => known.has(slug) && slug !== row.slug),
-    ])
-    return { ...row, files: parseFeatureFiles(text), deps: [...deps], globs: globs.get(row.slug) ?? [] }
-  })
-  return { features: list, confluence: parseConfluence(index) }
+  const file = parseEdgesFile(edgesText)
+  const edges: MapEdge[] =
+    file !== null
+      ? file.edges
+          .filter(e => known.has(e.from) && known.has(e.to) && e.from !== e.to)
+          .map(e => ({ ...e, proof: e.proof === '' ? null : e.proof, isVerified: true }))
+      : parseIndexEdges(index, rows).map(([from, to]) => ({ from, to, kinds: [], via: [], proof: null, isVerified: false }))
+  const has = new Set(edges.map(e => `${e.from}>${e.to}`))
+  // Links im Abschnitt "Intern" der Feature-Dateien zählen weiter, als unbelegte Kante.
+  for (const row of rows) {
+    for (const to of parseFeatureDeps(features[row.slug] ?? '')) {
+      if (!known.has(to) || to === row.slug || has.has(`${row.slug}>${to}`)) continue
+      has.add(`${row.slug}>${to}`)
+      edges.push({ from: row.slug, to, kinds: [], via: [], proof: null, isVerified: false })
+    }
+  }
+  const indexGlobs = parseIndexGlobs(index)
+  const fromFile = new Map((file?.features ?? []).map(f => [f.slug, f]))
+  const list: MapFeature[] = rows.map(row => ({
+    ...row,
+    files: parseFeatureFiles(features[row.slug] ?? ''),
+    deps: [...new Set(edges.filter(e => e.from === row.slug && isDrawn(e)).map(e => e.to))],
+    globs: fromFile.get(row.slug)?.globs ?? indexGlobs.get(row.slug) ?? [],
+    role: fromFile.get(row.slug)?.role ?? 'domain',
+  }))
+  const stamp = parseStamp(index)
+  const note =
+    file === null
+      ? edgesText === null ? null : 'unreadable'
+      : file.commit !== null && stamp !== null && !file.commit.startsWith(stamp) ? 'other-stand' : null
+  return { features: list, edges, source: file === null ? 'mermaid' : 'json', note, hasPage: false, confluence: parseConfluence(index) }
 }
 
 const slash = (path: string) => path.replace(/\\/g, '/')

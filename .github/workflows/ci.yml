@@ -31,3 +31,6 @@ jobs:
 
       - name: Plugin tests
         run: claude plugin test .
+
+      - name: Script tests (edges.mjs on a throwaway repo)
+        run: node --test mapper/scripts/edges.test.mjs

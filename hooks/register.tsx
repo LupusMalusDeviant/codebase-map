@@ -1,14 +1,17 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { BlueprintStatus, MapData, MapFeature } from '../types'
+import type { BlueprintStatus, MapData, MapEdge, MapFeature } from '../types'
 import {
   BLUEPRINT_DIR,
   CODE_ONLY,
+  EDGES_PATH,
   INDEX_PATH,
+  PAGE_PATH,
   blueprintSlugOf,
   buildMap,
   featureOf,
+  isDrawn,
   parseStamp,
   relativeTo,
 } from './blueprint'
@@ -66,7 +69,10 @@ const loadMap = async ($: EngineInterface, root: string, index: string): Promise
       features[entry.name.slice(0, -3)] = await $.fs.read(join(root, `${BLUEPRINT_DIR}/${entry.name}`))
     }
   }
-  return buildMap(index, features)
+  // edges.json ist die Quelle der Kanten; fehlt sie, liest buildMap den Mermaid-Block im INDEX.
+  const edges = await readOrNull($, join(root, EDGES_PATH)).catch(() => null)
+  const hasPage = await $.fs.exists(join(root, PAGE_PATH)).catch(() => false)
+  return { ...buildMap(index, features, edges), hasPage }
 }
 
 // Hält den Verweis-Block in CLAUDE.md aktuell; .claude/CLAUDE.md nur, wenn es keine im Wurzelordner gibt.
@@ -149,6 +155,7 @@ export const register: Register = (on, options) => {
       update: t.promptUpdate,
       check: t.promptCheck,
       publish: t.promptPublishAll,
+      share: t.promptShare,
     }
     if (action === '') {
       await openMap($, lang)
@@ -264,10 +271,12 @@ export const register: Register = (on, options) => {
     const marker = (slug: string) => ({ active: '●', touched: '◆', selected: '▸', idle: '·' })[stateOf(slug)]
     // resolve liefert für Elemente, die eine Oberfläche nicht kennt, einen leeren Platzhalter: nach Oberfläche entscheiden.
     const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
+    // Terminal: ⇢ für Kanten, die nur zur Laufzeit oder über HTTP bestehen, → für alle anderen.
     const rows = map.features.map(f => {
-      const uses = f.deps.length > 0 ? `  → ${f.deps.map(dep => nameOf(map, dep)).join(', ')}` : ''
-      return `${marker(f.slug)} ${f.name}${uses}`
+      const uses = f.deps.map(dep => `${isLoose(map, f.slug, dep) ? '⇢' : '→'} ${nameOf(map, dep)}`).join('  ')
+      return `${marker(f.slug)} ${f.name}${uses === '' ? '' : `  ${uses}`}`
     })
+    const note = map.note === 'unreadable' ? t.edgesUnreadable : map.note === 'other-stand' ? t.edgesOtherStand : null
     const graph = renderSvg(map, stateOf, t.legend)
     const confluence = map.confluence
     const isIndexPublished = confluence.pageId !== null
@@ -276,11 +285,13 @@ export const register: Register = (on, options) => {
       <Box flexDirection="column">
         <Text bold>{`${t.features(map.features.length)} · ${statusLine}`}</Text>
         <Text dimColor>{confluenceLine(map, lang)}</Text>
+        {note !== null && <Text color="yellow">{note}</Text>}
         <Button
           key="confluence"
           label={confluence.isOptedIn ? t.updateConfluence : t.publishAll}
           onPress={() => $.prompt.fill({ text: confluence.isOptedIn ? t.promptUpdateConfluence : t.promptPublishAll })}
         />
+        {map.hasPage === true && <Button key="share" label={t.shareMap} onPress={() => $.prompt.fill({ text: t.promptShare })} />}
         {Svg !== undefined ? (
           // No fixed size: a graph wider than the pane (often 1000-1800 px) scales into it instead of
           // overflowing, which made scrollbars come and go and the pane resize and redraw in a loop.
@@ -335,15 +346,40 @@ const picker = (
   )
 }
 
+const isLoose = (map: MapData, from: string, to: string) => {
+  const edge = (map.edges ?? []).find(one => one.from === from && one.to === to)
+  const drawn = edge?.kinds.filter(kind => kind !== 'cross') ?? []
+  return drawn.length > 0 && drawn.every(kind => kind === 'runtime' || kind === 'http')
+}
+
+// Eine Kante im Detail: Name, dann Art, via und Beleg, soweit bekannt.
+const edgeLine = (map: MapData, edge: MapEdge, other: string, lang: Lang) => {
+  const t = TEXT[lang]
+  const facts = [
+    edge.kinds.map(kind => t.kind[kind]).join(', '),
+    edge.via.map(one => `\`${one}\``).join(', '),
+    edge.proof === null ? '' : `\`${edge.proof}\``,
+    map.source === 'json' && !edge.isVerified ? t.unverified : '',
+  ].filter(one => one !== '')
+  return `- ${nameOf(map, other)}${facts.length === 0 ? '' : ` (${facts.join('; ')})`}`
+}
+
 const detail = (map: MapData, f: MapFeature, edited: string[], lang: Lang) => {
   const t = TEXT[lang]
-  const users = map.features.filter(other => other.deps.includes(f.slug)).map(other => other.name)
+  // Ältere Zustände ohne edges: aus deps ableiten, damit ein Neuladen mitten in der Session nichts leert.
+  const edges: MapEdge[] =
+    map.edges ?? map.features.flatMap(one => one.deps.map(to => ({ from: one.slug, to, kinds: [], via: [], proof: null, isVerified: false })))
+  const uses = edges.filter(edge => edge.from === f.slug).map(edge => edgeLine(map, edge, edge.to, lang))
+  const users = edges.filter(edge => edge.to === f.slug).map(edge => edgeLine(map, edge, edge.from, lang))
   const lines = [
     `### ${f.name}`,
     f.summary,
     '',
-    `**${t.uses}:** ${f.deps.map(dep => nameOf(map, dep)).join(', ') || '-'}  `,
-    `**${t.usedBy}:** ${users.join(', ') || '-'}`,
+    `**${t.uses}:**${uses.length === 0 ? ' -' : ''}`,
+    ...uses,
+    '',
+    `**${t.usedBy}:**${users.length === 0 ? ' -' : ''}`,
+    ...users,
     '',
     `**${t.files}** (\`docs/blueprints/${f.slug}.md\`):`,
     ...f.files.map(file => `- \`${file}\`${edited.includes(file) ? ' ✏️' : ''}`),

@@ -1,10 +1,14 @@
 #!/usr/bin/env node
 // Ermittelt die Feature-Kanten eines Repos maschinell und prüft die Blueprint-Dateien gegen den Code.
-// Aufruf:  node edges.mjs <repo> [--index docs/blueprints/INDEX.md] [--check] [--json]
+// Aufruf:  node edges.mjs <repo> [--index docs/blueprints/INDEX.md] [--check] [--json] [--write] [--no-mermaid]
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+
+import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
+
+const GENERATOR = 'edges.mjs 0.5.0'
 
 const args = process.argv.slice(2)
 const flag = name => args.includes(name)
@@ -13,11 +17,16 @@ const option = (name, fallback) => {
   return at >= 0 && args[at + 1] ? args[at + 1] : fallback
 }
 if (flag('--help') || flag('-h')) {
-  console.log(`node edges.mjs <repo> [--lang de|en] [--check] [--json] [--index <pfad>]
+  console.log(`node edges.mjs <repo> [--lang de|en] [--check] [--json] [--index <pfad>] [--write] [--html] [--fragment] [--no-mermaid]
 
 Liest docs/blueprints/INDEX.md (Feature-Tabelle und Abschnitt "## Zuordnung" mit Pfad-Globs),
 ordnet jede Quelldatei einem Feature zu und gibt den Abschnitt "## Kanten (geprüft)" aus.
---check prüft zusätzlich Pfade und Bezeichner in den Feature-Dateien gegen den Code.`)
+--check prüft zusätzlich Pfade und Bezeichner in den Feature-Dateien gegen den Code
+        und ob edges.json zum errechneten Stand passt.
+--write schreibt die Kanten als edges.json neben INDEX.md (Quelle für die Karte).
+--html schreibt zusätzlich map.html, die eigenständige Karte (schaltet --write ein).
+--fragment gibt die Karte ohne Dokumentgerüst auf stdout aus (für ein Artefakt), schreibt nichts.
+--no-mermaid lässt den Mermaid-Block im Abschnitt weg.`)
   process.exit(0)
 }
 const repo = args.find((a, i) => !a.startsWith('--') && !['--index', '--lang'].includes(args[i - 1] ?? '')) ?? '.'
@@ -49,8 +58,8 @@ const sectionOf = (text, heading) => {
 // Feature-Tabelle aus "## Features" (sonst aus dem ganzen INDEX), je Slug nur einmal.
 const featureText = sectionOf(index, /^## Features\b/m) || index
 const features = []
-for (const [, name, , slug] of featureText.matchAll(/^\|\s*([^|\n]+?)\s*\|\s*([^|\n]*?)\s*\|[^|\n]*\]\(\.\/([^)\s]+?)\.md\)[^|\n]*\|/gm)) {
-  if (!features.some(f => f.slug === slug)) features.push({ name: name.trim(), slug })
+for (const [, name, summary, slug] of featureText.matchAll(/^\|\s*([^|\n]+?)\s*\|\s*([^|\n]*?)\s*\|[^|\n]*\]\(\.\/([^)\s]+?)\.md\)[^|\n]*\|/gm)) {
+  if (!features.some(f => f.slug === slug)) features.push({ name: name.trim(), summary: summary.trim(), slug })
 }
 const bySlug = new Map(features.map(f => [f.slug, f]))
 
@@ -282,7 +291,63 @@ const rows = [...edges.values()]
   .sort((a, b) => a.from.localeCompare(b.from) || a.to.localeCompare(b.to))
 const nodeId = slug => slug.replace(/[^A-Za-z0-9]/g, '_')
 
+const EN = option('--lang', 'de') === 'en'
+
+// ---------- edges.json: die Quelle für die Karte ----------
+// Sprachneutrale Schlüssel, feste Reihenfolge, kein Zeitstempel: gleiche Eingabe ergibt gleiche Bytes.
+const KIND_KEY = { Build: 'build', Typ: 'type', Laufzeit: 'runtime', HTTP: 'http', Querschnitt: 'cross' }
+const edgesPath = join(blueprintDir, 'edges.json')
+const gitOrNull = (...a) => { try { return git(...a).trim() } catch { return null } }
+const fileCount = new Map()
+for (const slug of owner.values()) fileCount.set(slug, (fileCount.get(slug) ?? 0) + 1)
+const known = rows.filter(e => bySlug.has(e.from) && bySlug.has(e.to))
+for (const e of rows) if (!known.includes(e)) warnings.push(`Kante ${e.from} > ${e.to} nennt ein unbekanntes Feature; nicht geschrieben.`)
+const edgesFile = {
+  schema: 1,
+  generator: GENERATOR,
+  commit: gitOrNull('rev-parse', 'HEAD'),
+  isDirty: (gitOrNull('status', '--porcelain') ?? '').split('\n').some(line => SOURCE.test(line.slice(3).trim().replace(/^"|"$/g, ''))),
+  lang: EN ? 'en' : 'de',
+  features: features.map(f => ({
+    slug: f.slug,
+    name: f.name,
+    summary: f.summary,
+    role: role.get(f.slug) ?? 'domain',
+    globs: globs.filter(g => g.slug === f.slug).map(g => g.glob).sort(),
+    fileCount: fileCount.get(f.slug) ?? 0,
+  })),
+  edges: known.map(e => ({ from: e.from, to: e.to, kinds: e.kinds.map(k => KIND_KEY[k]), via: e.via, proof: e.proof })),
+  unassigned: [...unassigned].sort().slice(0, 200),
+  doubled: [...doubled].sort().slice(0, 200),
+}
+const edgesText = `${JSON.stringify(edgesFile, null, 2)}\n`
+// Stand und Arbeitsverzeichnis ändern sich mit jedem Commit; verglichen wird nur, was errechnet ist.
+const computedPart = text => { try { const { commit, isDirty, ...rest } = JSON.parse(text); return JSON.stringify(rest) } catch { return null } }
+// Erst vollständig daneben schreiben, dann umbenennen: ein abgebrochener Lauf lässt die alte Datei stehen.
+const writeWhole = (path, text) => {
+  const beside = `${path}.tmp`
+  writeFileSync(beside, text, 'utf8')
+  renameSync(beside, path)
+}
+// --fragment: die Karte ohne Dokumentgerüst auf stdout (für ein Artefakt); schreibt nichts.
+if (flag('--fragment')) {
+  process.stdout.write(renderPage(edgesFile, { fragment: true }))
+  process.exit(0)
+}
+// --html schreibt map.html daneben und schaltet --write ein: beide Dateien sind immer vom selben Lauf.
+if (flag('--write') || flag('--html')) writeWhole(edgesPath, edgesText)
+if (flag('--html')) {
+  if (features.length > MAX_FEATURES || known.length > MAX_EDGES) {
+    warnings.push(`map.html ohne Graph: ${features.length} Features und ${known.length} Kanten liegen über der Grenze (${MAX_FEATURES} / ${MAX_EDGES}).`)
+  }
+  writeWhole(join(blueprintDir, 'map.html'), renderPage(edgesFile))
+}
+
 const check = flag('--check') ? checkBlueprints() : null
+if (check) {
+  if (!existsSync(edgesPath)) check.push('edges.json fehlt (edges.mjs --write)')
+  else if (computedPart(readText(edgesPath)) !== computedPart(edgesText)) check.push('edges.json passt nicht zum errechneten Stand (edges.mjs --write)')
+}
 if (flag('--json')) {
   console.log(JSON.stringify({ sources: sources.length, assigned: owner.size, unassigned, doubled, edges: rows, check }, null, 1))
   process.exit(0)
@@ -290,22 +355,23 @@ if (flag('--json')) {
 
 const out = []
 out.push(`<!-- edges.mjs: ${sources.length} Quelldateien, ${owner.size} zugeordnet, ${unassigned.length} ohne Feature, ${doubled.length} doppelt -->`)
-const EN = option('--lang', 'de') === 'en'
-const KIND_EN = { Build: 'Build', Typ: 'Type', Laufzeit: 'Runtime', HTTP: 'HTTP', Querschnitt: 'Cross-cutting' }
+const KIND_EN ={ Build: 'Build', Typ: 'Type', Laufzeit: 'Runtime', HTTP: 'HTTP', Querschnitt: 'Cross-cutting' }
 out.push('', EN ? '## Edges (verified)' : '## Kanten (geprüft)', '')
 out.push(EN ? '| From | To | Kind | via | Evidence |' : '| Von | Nach | Art | via | Beleg |', '|-----|------|-----|-----|-------|')
 for (const e of rows) {
   const kinds = e.kinds.map(k => (EN ? KIND_EN[k] : k)).join(', ')
   out.push(`| [${bySlug.get(e.from)?.name ?? e.from}](./${e.from}.md) | [${bySlug.get(e.to)?.name ?? e.to}](./${e.to}.md) | ${kinds} | ${e.via.map(v => `\`${v}\``).join(', ')} | \`${e.proof}\` |`)
 }
-out.push('', '```mermaid', 'graph LR')
-for (const f of features) out.push(`    ${nodeId(f.slug)}["${f.name.replace(/["[\]]/g, '')}"]`)
-for (const e of rows) {
-  const drawn = e.kinds.filter(k => k !== 'Querschnitt')
-  if (drawn.length === 0) continue
-  out.push(`    ${nodeId(e.from)} ${drawn.every(k => k === 'Laufzeit' || k === 'HTTP') ? '-.->' : '-->'} ${nodeId(e.to)}`)
+if (!flag('--no-mermaid')) {
+  out.push('', '```mermaid', 'graph LR')
+  for (const f of features) out.push(`    ${nodeId(f.slug)}["${f.name.replace(/["[\]]/g, '')}"]`)
+  for (const e of rows) {
+    const drawn = e.kinds.filter(k => k !== 'Querschnitt')
+    if (drawn.length === 0) continue
+    out.push(`    ${nodeId(e.from)} ${drawn.every(k => k === 'Laufzeit' || k === 'HTTP') ? '-.->' : '-->'} ${nodeId(e.to)}`)
+  }
+  out.push('```')
 }
-out.push('```')
 out.push('', EN
   ? 'Arrow = "uses". Solid: build or type edge; dashed: runtime only, through an interface (DI) or an HTTP endpoint. An HTTP edge means the source names a route of the target; whether that code path is reached, and whether the exact sub-route exists, needs a look at the code. Cross-cutting edges (settings, audit, identity, logging) appear only in the table.'
   : 'Pfeil = „benutzt“. Durchgezogen: Build- oder Typ-Kante; gestrichelt: nur zur Laufzeit über ein Interface (DI) oder einen HTTP-Endpunkt. Eine HTTP-Kante heißt: Die Quelle nennt eine Route des Ziels; ob diese Stelle zur Laufzeit erreicht wird und ob die genaue Unterroute existiert, zeigt erst der Code. Querschnitt-Kanten (Settings, Audit, Identity, Logging) stehen nur in der Tabelle.')
