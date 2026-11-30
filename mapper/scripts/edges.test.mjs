@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import { schemaError } from './edges-schema.mjs'
 import { anchorsOf, renderPage } from './map-page.mjs'
 import { writeOutputs } from './write-outputs.mjs'
 
@@ -382,7 +383,20 @@ describe('edges.mjs, the ways it must not fail', () => {
   })
 
   test('a row of the feature table without a whole link ends the run with 2', () => {
-    const rows = ['| Lager | Führt den Bestand | [lager.md](./lager.md |', '| Lager | Führt den Bestand | lager.md |', '| Lager | Führt den Bestand |']
+    const rows = [
+      '| Lager | Führt den Bestand | [lager.md](./lager.md |',
+      '| Lager | Führt den Bestand | lager.md |',
+      '| Lager | Führt den Bestand |',
+      // indented rows are rows too
+      '  | Lager | Führt den Bestand | kein Link |',
+      '\t| Lager | Führt den Bestand | [lager.md](./lager.md |',
+      // half a link is none
+      '| Lager | Führt den Bestand | ](./lager.md) |',
+      '| Lager | Führt den Bestand | (./lager.md) |',
+      // the third cell has to end
+      '| Lager | Führt den Bestand | [lager.md](./lager.md)',
+      '| | Führt den Bestand | [lager.md](./lager.md) |',
+    ]
     for (const row of rows) {
       rmSync(edgesPath(), { force: true })
       writeFileSync(index(), INDEX.replace('| Lager & "Bestand" | Führt den Bestand | [lager.md](./lager.md) |', row))
@@ -393,6 +407,43 @@ describe('edges.mjs, the ways it must not fail', () => {
       assert.equal(existsSync(edgesPath()), false, row)
     }
     run('--write')
+  })
+
+  test('an indented feature table is read like any other', () => {
+    const indented = INDEX.replace(/^\| (Feature \| Kurz|-{3,}\|-|Bestellung \| Nimmt|Lager & |Protokoll \| Schreibt)/gm, '  | $1')
+    assert.notEqual(indented, INDEX)
+    writeFileSync(index(), indented)
+    const ran = run('--write')
+    const slugs = readEdges().features.map(f => f.slug)
+    writeFileSync(index(), INDEX)
+    run('--write')
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(slugs, ['bestellung', 'lager', 'protokoll'])
+  })
+
+  test('--check names an edges.json the pane would refuse, also when only commit or isDirty is wrong', () => {
+    run('--write')
+    const file = readEdges()
+    const { isDirty, ...withoutDirty } = file
+    const cases = [
+      [withoutDirty, /isDirty/],
+      [{ ...file, isDirty: 'no' }, /isDirty/],
+      [{ ...file, commit: 42 }, /commit/],
+      [{ ...file, generator: undefined }, /generator/],
+      [{ ...file, lang: 'fr' }, /lang/],
+      [{ ...file, unassigned: 'x' }, /unassigned/],
+      [{ ...file, edges: [{ ...file.edges[0], kinds: ['nonsense'] }, ...file.edges.slice(1)] }, /kinds/],
+    ]
+    for (const [bad, what] of cases) {
+      writeFileSync(edgesPath(), `${JSON.stringify(bad, null, 2)}\n`)
+      const out = run('--check').stdout
+      assert.match(out, /edges\.json entspricht nicht Schema 1/, String(what))
+      assert.match(out, what)
+    }
+    writeFileSync(edgesPath(), '{ not json')
+    assert.match(run('--check').stdout, /entspricht nicht Schema 1: kein JSON/)
+    run('--write')
+    assert.doesNotMatch(run('--check').stdout, /edges\.json/)
   })
 
   test('staging an unchanged file changes nothing: the proof does not depend on the index of git', () => {
@@ -545,6 +596,105 @@ describe('writeOutputs, when putting back fails too', () => {
     assert.equal(left.length, 3, left.join(' '))
     assert.match(copy ?? '', /^a\.json\.[0-9a-f]{12}\.bak$/)
     assert.equal(kept, 'old a')
+  })
+})
+
+describe('writeOutputs, when a helper file cannot be deleted', () => {
+  const real = { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+  const setUp = () => {
+    const dir = mkdtempSync(join(tmpdir(), 'edges-left-'))
+    const a = join(dir, 'a.json'), b = join(dir, 'b.html')
+    writeFileSync(a, 'old a')
+    writeFileSync(b, 'old b')
+    return { dir, a, b }
+  }
+  const busy = () => Object.assign(new Error('EBUSY: locked'), { code: 'EBUSY' })
+
+  test('a success names the copy that stayed, instead of keeping quiet about it', () => {
+    const { dir, a, b } = setUp()
+    let tries = 0
+    const left = writeOutputs([[a, 'new a'], [b, 'new b']], {
+      ...real,
+      unlinkSync: path => {
+        if (path.startsWith(a) && path.endsWith('.bak')) { tries++; throw busy() }
+        unlinkSync(path)
+      },
+    })
+    const names = readdirSync(dir).sort()
+    const text = readFileSync(a, 'utf8')
+    rmSync(dir, { recursive: true })
+    assert.equal(text, 'new a')
+    assert.equal(left.length, 1)
+    assert.match(left[0], /a\.json\.[0-9a-f]{12}\.bak$/)
+    assert.equal(tries, 3, 'tried more than once')
+    assert.equal(names.length, 3)
+  })
+
+  test('a lock that goes away is waited out: nothing stays, nothing is named', () => {
+    const { dir, a, b } = setUp()
+    let failed = false
+    const left = writeOutputs([[a, 'new a'], [b, 'new b']], {
+      ...real,
+      unlinkSync: path => {
+        if (!failed) { failed = true; throw busy() }
+        unlinkSync(path)
+      },
+    })
+    const names = readdirSync(dir).sort()
+    rmSync(dir, { recursive: true })
+    assert.deepEqual(left, [])
+    assert.deepEqual(names, ['a.json', 'b.html'])
+  })
+
+  test('a failure names the staging file that stayed', () => {
+    const { dir, a, b } = setUp()
+    let message = ''
+    try {
+      writeOutputs([[a, 'new a'], [b, 'new b']], {
+        ...real,
+        renameSync: () => { throw busy() },
+        unlinkSync: path => {
+          if (path.endsWith('.tmp') && path.startsWith(b)) throw busy()
+          unlinkSync(path)
+        },
+      })
+    } catch (error) { message = error.message }
+    const names = readdirSync(dir).sort()
+    const texts = [readFileSync(a, 'utf8'), readFileSync(b, 'utf8')]
+    rmSync(dir, { recursive: true })
+    assert.deepEqual(texts, ['old a', 'old b'])
+    assert.match(message, /nicht aufgeräumt: .*b\.html\.[0-9a-f]{12}\.tmp/)
+    assert.equal(names.length, 3)
+  })
+})
+
+describe('schema 1, as the script checks it', () => {
+  const good = () => ({
+    schema: 1, generator: 'edges.mjs 0.5.0', commit: null, isDirty: false, lang: 'de',
+    features: [{ slug: 'a', name: 'A', summary: '', role: 'domain', globs: [], fileCount: 0 }],
+    edges: [{ from: 'a', to: 'b', kinds: ['type', 'cross'], via: ['X'], proof: 'x.ts:1' }],
+    unassigned: [], doubled: [],
+  })
+  test('what edges.mjs writes passes', () => {
+    assert.equal(schemaError(good()), null)
+    assert.equal(schemaError({ ...good(), commit: 'abc' }), null)
+  })
+  test('each deviation the pane refuses is named', () => {
+    const edge = good().edges[0], feature = good().features[0]
+    const bad = [
+      null, [], { ...good(), schema: 2 }, { ...good(), features: 'x' }, { ...good(), edges: null },
+      { ...good(), doubled: Array.from({ length: 201 }, () => 'x') },
+      { ...good(), features: [{ ...feature, role: 'boss' }] },
+      { ...good(), features: [{ ...feature, fileCount: 1.5 }] },
+      { ...good(), features: [{ ...feature, slug: '' }] },
+      { ...good(), features: [null] },
+      { ...good(), edges: [{ ...edge, kinds: [] }] },
+      { ...good(), edges: [{ ...edge, kinds: ['type', 'type'] }] },
+      { ...good(), edges: [{ ...edge, via: ['a', 'b', 'c', 'd', 'e', 'f'] }] },
+      { ...good(), edges: [{ ...edge, proof: null }] },
+      { ...good(), edges: ['x'] },
+    ]
+    for (const [i, file] of bad.entries()) assert.equal(typeof schemaError(file), 'string', `case ${i}`)
   })
 })
 

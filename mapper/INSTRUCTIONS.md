@@ -246,7 +246,7 @@ If a `CLAUDE.md` exists in the repo (for example created with `/init`), also lin
 - `references/mermaid-snippets.md`: Mermaid patterns. Read only when diagrams are needed.
 - `references/heuristics.md`: heuristics for feature detection and dependency mapping. Only for unclear repo structures.
 - `references/confluence-publishing.md`: the optional Confluence level (Step 7). Read only when the user chose to publish.
-- `scripts/edges.mjs`: edge extraction and blueprint check (Step 4.0 and the verification run in Step 5), `edges.json`, `map.html` and the artifact form (Step 8). Run it, do not read it. `scripts/map-page.mjs` is the page it writes and `scripts/write-outputs.mjs` how it writes; do not read or run them.
+- `scripts/edges.mjs`: edge extraction and blueprint check (Step 4.0 and the verification run in Step 5), `edges.json`, `map.html` and the artifact form (Step 8). Run it, do not read it. `scripts/map-page.mjs` is the page it writes, `scripts/write-outputs.mjs` how it writes and `scripts/edges-schema.mjs` the schema `--check` holds `edges.json` to; do not read or run them.
 
 ## Do not
 

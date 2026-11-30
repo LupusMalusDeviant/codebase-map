@@ -156,27 +156,37 @@ export const parseEdgesFile = (text: string | null | undefined): Pick<EdgesFile,
     const role = isRecord(f) ? ROLES.find(one => one === f.role) : undefined
     if (!isRecord(f) || typeof f.slug !== 'string' || f.slug === '' || typeof f.name !== 'string' || typeof f.summary !== 'string') return null
     if (role === undefined || !isTexts(f.globs) || !Number.isInteger(f.fileCount) || (f.fileCount as number) < 0) return null
-    features.push({ slug: f.slug, name: f.name, summary: f.summary, role, globs: f.globs, fileCount: f.fileCount })
+    features.push({ slug: f.slug, name: f.name, summary: f.summary, role, globs: f.globs, fileCount: f.fileCount as number })
   }
   const edges: EdgesFile['edges'] = []
   for (const e of file.edges as unknown[]) {
     if (!isRecord(e) || typeof e.from !== 'string' || typeof e.to !== 'string' || typeof e.proof !== 'string') return null
     if (!isTexts(e.kinds) || e.kinds.length === 0 || !isTexts(e.via) || e.via.length > MAX_VIA) return null
     const kinds = KINDS.filter(kind => (e.kinds as string[]).includes(kind))
-    // Eine unbekannte Art ist ein Schemafehler, keine Kante ohne Art.
-    if (kinds.length !== new Set(e.kinds).size) return null
+    // Eine unbekannte oder doppelt genannte Art ist ein Schemafehler, keine Kante ohne Art.
+    if (kinds.length !== e.kinds.length) return null
     edges.push({ from: e.from, to: e.to, kinds, via: e.via, proof: e.proof })
   }
   return { commit: file.commit === null ? null : file.commit.toLowerCase(), features, edges }
 }
 
 // Text als Markdown-Code, den kein Inhalt verlassen kann: der Zaun ist länger als jede Backtick-Folge im Text.
+// Ein leerer Text ergibt nichts: zwei nackte Zäune hintereinander würden sich mit dem Zaun des nächsten
+// Abschnitts paaren und dessen Inhalt freilegen.
 export const codeSpan = (text: string): string => {
   const flat = text.replace(/[\r\n]+/g, ' ')
+  if (flat.trim() === '') return ''
   const longest = Math.max(0, ...[...flat.matchAll(/`+/g)].map(([run]) => run.length))
   const fence = '`'.repeat(longest + 1)
   return longest === 0 ? `${fence}${flat}${fence}` : `${fence} ${flat} ${fence}`
 }
+
+// Mehrere Texte als Code, durch Komma getrennt; leere fallen heraus.
+export const codeSpans = (texts: readonly string[]): string =>
+  texts
+    .map(codeSpan)
+    .filter(span => span !== '')
+    .join(', ')
 
 // Reine Querschnitt-Kanten stehen nur im Detail, nicht in der Zeichnung.
 export const isDrawn = (edge: MapEdge) => edge.kinds.length === 0 || edge.kinds.some(kind => kind !== 'cross')

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { buildMap, codeSpan, parseEdgesFile } from '../hooks/blueprint'
+import { buildMap, codeSpan, codeSpans, parseEdgesFile } from '../hooks/blueprint'
 import { MAX_COLS, layers, renderSvg } from '../hooks/svg'
 
 const INDEX = [
@@ -183,6 +183,23 @@ describe('edges.json in the map', () => {
     expect(codeSpan('x` [klick](https://example.invalid) `y')).toBe('`` x` [klick](https://example.invalid) `y ``')
     expect(codeSpan('a``b`c')).toBe('``` a``b`c ```')
     expect(codeSpan('eins\nzwei\r\n# drei')).toBe('`eins zwei # drei`')
+  })
+
+  // Two bare fences in a row would pair with the fence of the next span and set its content free.
+  test('codeSpans: an empty entry gives nothing, so the next one stays code', () => {
+    expect(codeSpan('')).toBe('')
+    expect(codeSpan(' \n ')).toBe('')
+    expect(codeSpans(['', '[click](https://attacker.invalid)`'])).toBe('`` [click](https://attacker.invalid)` ``')
+    expect(codeSpans(['IStock', '', 'a`b', ' '])).toBe('`IStock`, `` a`b ``')
+    expect(codeSpans(['', ''])).toBe('')
+    // every backtick run in the output that opens a span is closed by one of the same length
+    const joined = codeSpans(['a', '', '`x', 'y``', ''])
+    expect(joined).toBe('`a`, `` `x ``, ``` y`` ```')
+  })
+
+  test('a kind named twice is a schema error, as the script sees it too', () => {
+    const edge = { from: 'a', to: 'b', kinds: ['type', 'type'], via: [], proof: 'x.ts:1' }
+    expect(parseEdgesFile(edgesJson({ edges: [edge] }))).toBe(null)
   })
 })
 

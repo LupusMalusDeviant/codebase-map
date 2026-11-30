@@ -11,6 +11,7 @@ import {
   blueprintSlugOf,
   buildMap,
   codeSpan,
+  codeSpans,
   featureOf,
   isDrawn,
   parseStamp,
@@ -364,7 +365,7 @@ const edgeLine = (map: MapData, edge: MapEdge, other: string, lang: Lang) => {
   const facts = [
     edge.kinds.map(kind => t.kind[kind]).join(', '),
     // Über codeSpan: via und Beleg stammen aus dem Repo und dürfen kein Markdown werden.
-    edge.via.map(codeSpan).join(', '),
+    codeSpans(edge.via),
     edge.proof === null ? '' : codeSpan(edge.proof),
     map.source === 'json' && !edge.isVerified ? t.unverified : '',
   ].filter(one => one !== '')

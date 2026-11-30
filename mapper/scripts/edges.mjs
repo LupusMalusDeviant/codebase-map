@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
+import { schemaError } from './edges-schema.mjs'
 import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
 import { writeOutputs } from './write-outputs.mjs'
 
@@ -65,23 +66,27 @@ const hasFeatureSection = /^## Features\b/m.test(index)
 const features = []
 // Zeile für Zeile: erst die Zeile der Tabelle erkennen (Name, Kurzbeschreibung, Link in der dritten Spalte),
 // dann den Slug prüfen. Ein Muster, das nur gültige Slugs fängt, liesse eine Zeile mit kaputtem Link still aus.
-const featureLines = featureText.split('\n')
+// Eine Tabellenzeile ist jede Zeile, die nach Leerraum mit "|" beginnt, auch eine eingerückte.
+const featureLines = featureText.split('\n').map(line => line.trim())
 const isRule = line => /^\|[\s:|-]*-[\s:|-]*$/.test(line ?? '')
 for (let i = 0; i < featureLines.length; i++) {
   const line = featureLines[i]
   // Kopfzeile (die Zeile über der Trennlinie) und Trennlinie sind keine Features.
   if (!line.startsWith('|') || isRule(line) || isRule(featureLines[i + 1])) continue
-  const row = /^\|\s*([^|]+?)\s*\|\s*([^|]*?)\s*\|([^|]*)\|/.exec(line)
-  const target = row === null ? undefined : /\]\(([^)]*)\)/.exec(row[3])?.[1]
+  // Zellen zwischen den Strichen; verlangt sind Name, Kurzbeschreibung und eine dritte Zelle, die mit "|" endet.
+  const cells = line.split('|').slice(1)
+  const row = cells.length >= 4 && cells[0].trim() !== '' ? cells : null
+  // Ein ganzer Markdown-Link: [Text](Ziel). Nur ein Ziel "./<slug>.md" ist ein Feature.
+  const target = row === null ? undefined : /\[[^\]]*\]\(([^)]*)\)/.exec(row[2])?.[1]
   const slug = target === undefined ? undefined : /^\.\/(.*)\.md$/.exec(target.trim())?.[1]
   if (slug === undefined) {
     // Im Abschnitt "## Features" ist jede Tabellenzeile ein Feature und braucht ihren Link.
     // Ohne den Abschnitt wird der ganze INDEX durchsucht; dort gehören andere Zeilen zu anderen Tabellen.
-    if (hasFeatureSection) fail(`Ungültiger Link in der Feature-Tabelle, erwartet wird "./<slug>.md" in der dritten Spalte: ${line.trim()}`)
+    if (hasFeatureSection) fail(`Ungültiger Link in der Feature-Tabelle, erwartet wird "[…](./<slug>.md)" in der dritten Spalte: ${line}`)
     continue
   }
   if (!SLUG.test(slug) || slug.includes('..')) fail(`Ungültiger Feature-Slug im INDEX: "${slug}". Erlaubt sind Buchstaben, Ziffern, Punkt, Unterstrich und Bindestrich, ohne Pfad.`)
-  if (!features.some(f => f.slug === slug)) features.push({ name: row[1].trim(), summary: row[2].trim(), slug })
+  if (!features.some(f => f.slug === slug)) features.push({ name: row[0].trim(), summary: row[1].trim(), slug })
 }
 const bySlug = new Map(features.map(f => [f.slug, f]))
 
@@ -422,7 +427,8 @@ const writeAll = outputs => {
     if (isDir) fail(`Ziel ist ein Ordner, keine Datei: ${path}. Nichts geschrieben.`)
   }
   try {
-    writeOutputs(outputs)
+    const left = writeOutputs(outputs)
+    if (left.length) warnings.push(`Geschrieben, aber nicht aufgeräumt (bitte löschen): ${left.join(', ')}`)
   } catch (error) {
     console.error(`Schreiben fehlgeschlagen: ${error.message}`)
     process.exit(1)
@@ -446,7 +452,12 @@ writeAll([
 const check = flag('--check') ? checkBlueprints() : null
 if (check) {
   const current = existsSync(edgesPath) && isPlainAt(edgesPath) ? readFileSync(edgesPath, 'utf8') : null
+  // Erst das Schema, dann der Stand: commit und isDirty bleiben beim Vergleich aussen vor, müssen aber da sein
+  // und den richtigen Typ haben, sonst weist das Pane die Datei ab und --check hätte sie durchgewinkt.
+  let wrong = null
+  if (current !== null) { try { wrong = schemaError(JSON.parse(current)) } catch { wrong = 'kein JSON' } }
   if (current === null) check.push('edges.json fehlt (edges.mjs --write)')
+  else if (wrong !== null) check.push(`edges.json entspricht nicht Schema 1: ${wrong} (edges.mjs --write)`)
   else if (computedPart(current) !== computedPart(edgesText)) check.push('edges.json passt nicht zum errechneten Stand (edges.mjs --write)')
   // Eine Karte, die nicht aus der vorliegenden edges.json stammt, sähe gültig aus und zeigte Altes.
   if (current !== null && existsSync(pagePath)) {

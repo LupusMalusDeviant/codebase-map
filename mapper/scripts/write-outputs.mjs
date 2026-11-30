@@ -4,17 +4,21 @@ import { randomBytes } from 'node:crypto'
 import { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 
 const REAL = { closeSync, existsSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync }
+// So oft wird das Löschen einer eigenen Hilfsdatei versucht (ein Virenscanner hält sie manchmal kurz fest).
+const TRIES = 3
 
-// outputs: [[pfad, text], …]. Wirft bei einem Fehler; dann steht jedes Ziel wieder so da wie vor dem Aufruf.
+// outputs: [[pfad, text], …].
+// Gelingt alles, kommt die Liste der Hilfsdateien zurück, die sich nicht löschen liessen (im Normalfall leer).
+// Bei einem Fehler wirft die Funktion; dann steht jedes Ziel wieder so da wie vor dem Aufruf, und die Meldung
+// nennt jede Datei, die trotzdem liegen geblieben ist.
 // 1. Jede Ausgabe vollständig in eine neue Nachbardatei. Der Name ist zufällig und die Datei wird exklusiv
 //    angelegt ("wx"): ein vorbereiteter Symlink unter einem festen Namen kann den Schreibzugriff nicht umlenken.
 // 2. Von jedem vorhandenen Ziel eine Kopie daneben, ebenso angelegt.
 // 3. Alle Nachbardateien auf ihre Ziele umbenennen. Scheitert eine, kommen die schon ersetzten Ziele aus den
 //    Kopien zurück, und ein Ziel, das es vorher nicht gab, wird wieder entfernt.
-// Was dieser Aufruf angelegt hat, räumt er auch nach einem halben Schreiben wieder weg.
 export const writeOutputs = (outputs, fs = REAL) => {
   const name = (path, end) => `${path}.${randomBytes(6).toString('hex')}.${end}`
-  const owned = new Set() // jede Datei, die dieser Aufruf angelegt hat und die noch daliegt
+  const owned = new Set() // jede Hilfsdatei, die dieser Aufruf angelegt hat und die noch daliegt
   const staged = [] // [nachbar, ziel]
   const kept = new Map() // ziel -> kopie oder null (gab es nicht)
   const published = []
@@ -24,7 +28,19 @@ export const writeOutputs = (outputs, fs = REAL) => {
     owned.add(path)
     try { fs.writeFileSync(fd, data) } finally { fs.closeSync(fd) }
   }
-  const drop = path => { try { fs.unlinkSync(path) } catch {} owned.delete(path) }
+  // Eigene Hilfsdateien löschen; zurück kommen die, die danach noch da sind.
+  const sweep = () => {
+    const left = []
+    for (const path of [...owned]) {
+      let isGone = false
+      for (let i = 0; i < TRIES && !isGone; i++) {
+        try { fs.unlinkSync(path); isGone = true } catch (error) { isGone = error?.code === 'ENOENT' }
+      }
+      if (isGone) owned.delete(path)
+      else left.push(path)
+    }
+    return left
+  }
   try {
     for (const [path, text] of outputs) {
       const beside = name(path, 'tmp')
@@ -44,6 +60,7 @@ export const writeOutputs = (outputs, fs = REAL) => {
     }
   } catch (error) {
     const lost = []
+    const copies = []
     for (const path of published.reverse()) {
       const copy = kept.get(path)
       try {
@@ -51,13 +68,14 @@ export const writeOutputs = (outputs, fs = REAL) => {
         else { fs.renameSync(copy, path); owned.delete(copy) }
       } catch {
         lost.push(path)
-        // Diese Kopie ist jetzt der einzige alte Stand: sie bleibt liegen.
-        if (copy !== null) owned.delete(copy)
+        // Diese Kopie ist jetzt der einzige alte Stand: sie bleibt liegen und wird genannt.
+        if (copy !== null) { owned.delete(copy); copies.push(copy) }
       }
     }
-    for (const path of [...owned]) drop(path)
-    if (lost.length) error.message += ` (nicht zurückgesetzt: ${lost.join(', ')}; der alte Stand liegt als .bak daneben)`
+    const left = sweep()
+    if (lost.length) error.message += ` (nicht zurückgesetzt: ${lost.join(', ')}${copies.length ? `; alter Stand in: ${copies.join(', ')}` : ''})`
+    if (left.length) error.message += ` (nicht aufgeräumt: ${left.join(', ')})`
     throw error
   }
-  for (const path of [...owned]) drop(path)
+  return sweep()
 }
