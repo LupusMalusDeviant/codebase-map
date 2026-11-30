@@ -1128,9 +1128,35 @@ describe('the blueprint folder, wherever it lies and however it is named', () =>
     const wrote = existsSync(join(web, 'edges.json'))
     rmSync(join(root, 'docs/linked'), { recursive: true })
     assert.equal(ran.status, 2, ran.stdout)
-    assert.match(ran.stderr, /Nichts geschrieben/)
+    // refused for the link on the way, not for the spelling of the path
+    assert.match(ran.stderr, /liegt hinter einem Symlink/)
     assert.equal(page, 'the application')
     assert.equal(wrote, false)
+  })
+
+  test('Windows: an index named with the long-path prefix in an ordinary folder is written', t => {
+    if (process.platform !== 'win32') { t.skip('the \\\\?\\ prefix is a Windows matter'); return }
+    const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' })
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', `\\\\?\\${root}\\docs\\blueprints\\INDEX.md`, '--html'], { encoding: 'utf8' })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.ok(existsSync(join(root, 'docs/blueprints/edges.json')) && existsSync(join(root, 'docs/blueprints/map.html')))
+  })
+
+  test('--check: an index in a folder above the repo makes no file of the repo a blueprint file', t => {
+    const above = mkdtempSync(join(tmpdir(), 'edges-above-'))
+    t.after(() => rmSync(above, { recursive: true, force: true }))
+    const root = join(above, 'repo')
+    const put = (path, text) => { mkdirSync(dirname(join(above, path)), { recursive: true }); writeFileSync(join(above, path), text, 'utf8') }
+    put('INDEX.md', '# Blueprint\n\n## Features\n\n| Feature | Kurzbeschreibung | Blueprint |\n|---|---|---|\n| docs | x | [docs.md](./docs.md) |\n\n## Zuordnung\n\n| Feature | Pfade | Rolle |\n|---|---|---|\n| [docs](./docs.md) | `src/docs/**` | fach |\n')
+    put('docs.md', '# docs\n\nUses `KeptService`.\n')
+    put('repo/src/docs/a.ts', 'export class KeptService {}\n')
+    const inRepo = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+    inRepo('init', '-q')
+    inRepo('add', '-A')
+    inRepo('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init')
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', join(above, 'INDEX.md'), '--check'], { encoding: 'utf8' })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: KeptService/)
   })
 
   test('Windows: the drive letter in another case is the same drive, the outputs are written', t => {

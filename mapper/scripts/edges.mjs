@@ -89,7 +89,8 @@ const repoReal = realOrNull(resolve(repo))
 const blueprintReal = realOrNull(blueprintDir)
 const realDirs = new Map()
 const isBlueprintFile = path => {
-  if (blueprintReal === null) return false
+  // Ausserhalb heisst auch: darüber. Ein INDEX in "/work" nimmt keine Datei des Repos "/work/repo" aus.
+  if (blueprintReal === null || repoReal === null || !isWithin(repoReal, blueprintReal)) return false
   const dir = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : ''
   if (!realDirs.has(dir)) realDirs.set(dir, realOrNull(join(repo, dir)))
   const real = realDirs.get(dir)
