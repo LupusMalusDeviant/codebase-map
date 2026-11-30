@@ -17,6 +17,7 @@ const IDENT_DOLLAR = /[\p{L}_$][\p{L}\p{N}_$]*/uy
 // Nach diesen Zeichen und Wörtern beginnt mit "/" ein regulärer Ausdruck, sonst ist es eine Division.
 const BEFORE_REGEX = '(,=:[!&|?{;+-*%~^'
 const WORD_BEFORE_REGEX = /^(return|typeof|case|in|of|void|delete|throw|yield|await|do|else)$/
+const MAX_NEST = 100
 
 const scanText = (text, lang, isKotlin) => {
   const n = text.length
@@ -39,6 +40,16 @@ const scanText = (text, lang, isKotlin) => {
     return re.exec(text)
   }
 
+  // Ein Ausdruck in einer Zeichenkette, der wieder Zeichenketten mit Ausdrücken enthält: jede Ebene ruft den
+  // Abtaster erneut auf. Ab MAX_NEST Ebenen wird nicht weiter hineingelesen; der Ausdruck gilt dann als Text der
+  // Zeichenkette. So endet der Lauf auch bei einer Datei, die nur aus Schachtelung besteht.
+  let level = 0
+  const inner = (i, hole) => {
+    if (level >= MAX_NEST) return i
+    level++
+    try { return code(i, hole) } finally { level-- }
+  }
+
   // Eine Zeichenkette ab `start` (mit Präfix), Inhalt ab `open`. Zurück: die Stelle hinter ihr.
   //   close: Endzeichen; isRun: eine Folge von mindestens so vielen Anführungszeichen beendet (Rohzeichenkette)
   //   isMulti: darf über Zeilen gehen; esc: 'backslash' | 'double' | 'none'
@@ -56,8 +67,10 @@ const scanText = (text, lang, isKotlin) => {
       }
       if (o.isPython && ch === '\\' && text[k + 1] === 'N' && text[k + 2] === '{') {
         // \N{SNOWMAN} ist ein benanntes Zeichen, kein Ausdruck.
-        const e = text.indexOf('}', k + 3)
-        k = e < 0 ? n : e + 1
+        // Fehlt die schliessende Klammer in der Zeile (ein Name ist kurz), bleibt es bei den zwei Zeichen "\N".
+        let e = k + 3
+        while (e < n && e < k + 103 && text[e] !== '}' && text[e] !== '\n') e++
+        k = text[e] === '}' ? e + 1 : k + 2
         continue
       }
       // "\{" ist in Python keine Maskierung: die Klammer öffnet weiter einen Ausdruck.
@@ -84,7 +97,7 @@ const scanText = (text, lang, isKotlin) => {
         if (r < o.hole.n) { k += r; continue }
         const inside = k + r
         hide(seg, inside)
-        const end = code(inside, { isLine: !o.isMulti, hasFormat: true })
+        const end = inner(inside, { isLine: !o.isMulti, hasFormat: true })
         seg = end
         if (text[end] !== '}') { k = end; continue }
         k = end + Math.min(o.hole.n, run('}', end))
@@ -93,7 +106,7 @@ const scanText = (text, lang, isKotlin) => {
       if (o.hole?.kind === 'dollar' && ch === '$') {
         if (text[k + 1] === '{') {
           hide(seg, k + 2)
-          const end = code(k + 2, { isLine: !o.isMulti })
+          const end = inner(k + 2, { isLine: !o.isMulti })
           seg = end
           k = text[end] === '}' ? end + 1 : end
           continue
@@ -169,7 +182,7 @@ const scanText = (text, lang, isKotlin) => {
       if (c === '}' || (c === '\n' && hole.isLine)) break
       if (c === '{') {
         hide(seg, k + 1)
-        const end = code(k + 1, hole)
+        const end = inner(k + 1, hole)
         seg = end
         k = end
         if (text[end] !== '}') break
@@ -238,19 +251,19 @@ const scanText = (text, lang, isKotlin) => {
       if (after > i) { i = after; last = 'x'; lastWord = ''; continue }
       if (lang === 'ts' && ch === '/' && (last === '' || BEFORE_REGEX.includes(last) || (last === 'a' && WORD_BEFORE_REGEX.test(lastWord)))) {
         // Regulärer Ausdruck: bis zum "/" ausserhalb einer Zeichenklasse. Endet er in der Zeile nicht, gilt die Zeile.
-        const lineEnd = eol(i)
+        // Das Zeilenende wird beim Lesen gefunden, nicht vorab gesucht: sonst kostet jeder Ausdruck die ganze Zeile.
         let k = i + 1
         let isClass = false
         let end = -1
-        while (k < lineEnd) {
+        while (k < n && text[k] !== '\n') {
           const c = text[k]
-          if (c === '\\') { k += 2; continue }
+          if (c === '\\' && text[k + 1] !== '\n') { k += 2; continue }
           if (c === '[') isClass = true
           else if (c === ']') isClass = false
           else if (c === '/' && !isClass) { end = k + 1; break }
           k++
         }
-        if (end < 0) end = lineEnd
+        if (end < 0) end = Math.min(k, n)
         hide(i, end)
         i = end
         last = 'x'
@@ -277,17 +290,19 @@ const razorText = stripped =>
   stripped.replace(/^([ \t]*)@:([^\n]*)/gm, (whole, indent, line) => {
     const out = line.split('').map(() => ' ')
     const keep = (from, to) => { for (let k = from; k < to; k++) out[k] = line[k] }
-    // Stelle hinter der Klammer, die zu der an `at` passt; ohne Gegenstück -1.
-    const closing = at => {
-      const open = line[at]
-      const close = open === '(' ? ')' : ']'
-      let depth = 0
-      for (let k = at; k < line.length; k++) {
-        if (line[k] === open) depth++
-        else if (line[k] === close && --depth === 0) return k + 1
+    // Stelle hinter der Klammer, die zu der an `at` passt; ohne Gegenstück -1. Runde und eckige Klammern je für
+    // sich, in einem Durchgang über die Zeile vorab bestimmt: nicht für jede Klammer neu gesucht.
+    const closeOf = new Map()
+    const open = { '(': [], '[': [] }
+    for (let k = 0; k < line.length; k++) {
+      const c = line[k]
+      if (c === '(' || c === '[') open[c].push(k)
+      else if (c === ')' || c === ']') {
+        const from = open[c === ')' ? '(' : '['].pop()
+        if (from !== undefined) closeOf.set(from, k + 1)
       }
-      return -1
     }
+    const closing = at => closeOf.get(at) ?? -1
     let i = 0
     while (i < line.length) {
       if (line[i] !== '@') { i++; continue }

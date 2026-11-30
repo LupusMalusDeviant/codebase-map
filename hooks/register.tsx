@@ -78,8 +78,12 @@ const locate = async ($: EngineInterface, root: string): Promise<{ dir: string; 
 
 const loadMap = async ($: EngineInterface, root: string, index: string, dir: string, file: string): Promise<MapData> => {
   const features: Record<string, string> = {}
-  for (const entry of await $.fs.list(join(root, dir))) {
-    if (entry.kind === 'file' && entry.name.endsWith('.md') && entry.name.toLowerCase() !== file.toLowerCase()) {
+  const entries = await $.fs.list(join(root, dir))
+  // Der INDEX unter dem Namen, den er im Ordner hat. Nur dieser eine Eintrag ist kein Feature: liegen INDEX.md und
+  // ein Feature index.md nebeneinander, bleibt das Feature.
+  const indexName = nameIn(entries.filter(entry => entry.kind === 'file').map(entry => entry.name), file)
+  for (const entry of entries) {
+    if (entry.kind === 'file' && entry.name.endsWith('.md') && entry.name !== indexName) {
       features[entry.name.slice(0, -3)] = await $.fs.read(join(root, `${dir}/${entry.name}`))
     }
   }

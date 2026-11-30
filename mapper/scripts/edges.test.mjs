@@ -916,12 +916,58 @@ describe('codeOnly: what stays of a source text as code', () => {
     assert.deepEqual(wordsOf('@{ var s = "@:"; var d = new Document(); }\n', 'a.cshtml').slice(-1), ['Document'])
   })
 
+  test('long input is read in time that grows with its length: regular expressions, Razor brackets', () => {
+    const timed = (text, path) => {
+      const started = Date.now()
+      codeOnly(text, text, path)
+      return Date.now() - started
+    }
+    const regexes = `${'a=/x/;'.repeat(300000)}\nconst b = Document\n`
+    assert.ok(timed(regexes, 'a.js') < 3000, 'regular expressions on one line')
+    assert.deepEqual(wordsOf(`${'a=/x/;'.repeat(50)}\nconst b = Document\n`, 'a.js').slice(-3), ['const', 'b', 'Document'])
+    const razor = `@:${'@('.repeat(100000)} @Document.Name\n`
+    assert.ok(timed(razor, 'a.cshtml') < 3000, 'unmatched brackets behind @:')
+    assert.deepEqual(wordsOf(`@:${'@('.repeat(50)} @Document.Name\n`, 'a.cshtml'), ['Document', 'Name'])
+  })
+
+  test('templates nested 1500 deep end without a crash; what lies behind them is code again', () => {
+    const deep = `const a = ${'`${'.repeat(1500)}Document${'}`'.repeat(1500)}\nconst b = Folder\n`
+    const words = wordsOf(deep, 'a.js')
+    assert.deepEqual(words.slice(-3), ['const', 'b', 'Folder'])
+    assert.deepEqual(wordsOf(`const a = ${'`${'.repeat(5)}Document${'}`'.repeat(5)}\n`, 'a.js'), ['const', 'a', 'Document'])
+  })
+
+  test('Python: an unfinished \\N{ does not swallow the lines after it', () => {
+    assert.deepEqual(wordsOf('s = "\\N{unfinished\nDocument()\n', 'a.py'), ['s', 'Document'])
+  })
+
   test('Razor: behind "@:" only expressions stay, and "@@" is a literal "@"', () => {
     assert.deepEqual(wordsOf('@:literal @@Document and @Folder.Name\n<b TItem="Token"></b>\n', 'a.cshtml'), ['Folder', 'Name', 'b', 'TItem', 'Token', 'b'])
   })
 })
 
 describe('shipped libraries and the name of the folder (found on a real repo)', () => {
+  test('a "Docs" that is a symlink out of the repo is not read: the script ends with 2', t => {
+    const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' }, 'kept/blueprints')
+    const outside = mkdtempSync(join(tmpdir(), 'edges-away-'))
+    t.after(() => rmSync(outside, { recursive: true, force: true }))
+    mkdirSync(join(outside, 'blueprints'))
+    writeFileSync(join(outside, 'blueprints/INDEX.md'), readFileSync(join(root, 'kept/blueprints/INDEX.md')))
+    try {
+      symlinkSync(outside, join(root, 'Docs'), process.platform === 'win32' ? 'junction' : 'dir')
+    } catch (error) {
+      t.skip(`no symlinks here (${error.code})`)
+      return
+    }
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--json'], { encoding: 'utf8' })
+    assert.equal(ran.status, 2, ran.stdout)
+    assert.match(ran.stderr, /nicht im Repo/)
+    assert.equal(ran.stdout, '')
+    // named explicitly, it is the caller's choice and is read as before
+    const named = spawnSync(process.execPath, [SCRIPT, root, '--index', 'Docs/blueprints/INDEX.md', '--json'], { encoding: 'utf8' })
+    assert.equal(named.status, 0, named.stderr)
+  })
+
   test('an index named "index.md" is found without --index', t => {
     const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' })
     renameSync(join(root, 'docs/blueprints/INDEX.md'), join(root, 'docs/blueprints/_i.md'))

@@ -55,6 +55,18 @@ if (!existsSync(indexPath)) {
   console.error(`INDEX nicht gefunden: ${indexPath}\nErst die Feature-Tabelle und den Abschnitt "## Zuordnung" in INDEX.md schreiben, dann das Skript aufrufen.`)
   process.exit(2)
 }
+// Der selbst gefundene INDEX muss im Repo liegen: führt docs, blueprints oder INDEX.md als Symlink hinaus, wird
+// nichts gelesen. Wer --index angibt, hat den Pfad selbst gewählt.
+if (!flag('--index')) {
+  let isInside = false
+  try {
+    isInside = realpathSync(indexPath).startsWith(realpathSync(resolve(repo)) + sep)
+  } catch {}
+  if (!isInside) {
+    console.error(`Der INDEX liegt nicht im Repo (Symlink?): ${indexPath}\nNichts gelesen. Mit --index <pfad> lässt sich ein INDEX ausserhalb ausdrücklich angeben.`)
+    process.exit(2)
+  }
+}
 const warnings = []
 const blueprintDir = indexPath.replace(/[\\/][^\\/]+$/, '')
 

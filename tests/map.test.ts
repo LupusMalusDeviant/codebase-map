@@ -183,6 +183,15 @@ describe('Codebase Map', () => {
     expect((held.get('map') as any)?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
   })
 
+  test('INDEX.md and a feature file index.md side by side: the feature keeps its files', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Index | search index | [index.md](./index.md) |\n',
+      '/w/docs/blueprints/index.md': '# Index\n\n## Files\n\n- `src/index/build.ts`\n',
+    }
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any)?.features?.map((f: any) => [f.slug, f.files])).toEqual([['index', ['src/index/build.ts']]])
+  })
+
   test('two folders that differ only in case: the exact name wins, a wrong guess is not made', async ($: any, on: any) => {
     const files: Record<string, string> = {
       '/w/Docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
