@@ -4,7 +4,7 @@
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { join, relative, resolve, sep } from 'node:path'
 
 import { codeOnly, langOf } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
@@ -56,9 +56,8 @@ const trueCase = (base, parts) => {
   return out.join('/')
 }
 // Gesucht wird nur ohne --index.
-// Liegt `target` in `root` (oder ist es `root`)? Über den relativen Pfad, nicht über den Textanfang: ein Repo im
-// Wurzelordner eines Laufwerks ("X:\", "/") endet schon auf dem Trennzeichen.
-const isWithin = (root, target) => isWithinBy(relative, isAbsolute, sep, root, target)
+// Liegt `target` in `root` (oder ist es `root`)? Beide aufgelöst (realpath); die Regel steht in within.mjs.
+const isWithin = (root, target) => isWithinBy(sep, root, target)
 const givenIndex = option('--index', null)
 const indexPath = resolve(repo, givenIndex ?? trueCase(resolve(repo), ['docs', 'blueprints', 'INDEX.md']))
 if (!existsSync(indexPath)) {

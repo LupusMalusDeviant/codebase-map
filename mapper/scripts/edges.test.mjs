@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join, posix, win32 } from 'node:path'
+import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
@@ -1029,8 +1029,15 @@ describe('shipped libraries and the name of the folder (found on a real repo)', 
 })
 
 describe('inside the repo or not', () => {
-  const win = (root, target) => isWithinBy(win32.relative, win32.isAbsolute, win32.sep, root, target)
-  const unix = (root, target) => isWithinBy(posix.relative, posix.isAbsolute, posix.sep, root, target)
+  const win = (root, target) => isWithinBy('\\', root, target)
+  const unix = (root, target) => isWithinBy('/', root, target)
+
+  // Windows can hold "repo" and "REPO" side by side (case-sensitive folders): the other one is outside.
+  test('a sibling that differs only in case is outside, on both kinds of path', () => {
+    assert.equal(win('X:\\work\\repo', 'X:\\work\\REPO\\docs\\blueprints'), false)
+    assert.equal(win('X:\\work\\repo', 'X:\\work\\REPO'), false)
+    assert.equal(unix('/work/repo', '/work/REPO/docs/blueprints'), false)
+  })
 
   test('a repo in the root of a drive or of the file system contains its files', () => {
     assert.equal(win('X:\\', 'X:\\docs\\blueprints\\INDEX.md'), true)
