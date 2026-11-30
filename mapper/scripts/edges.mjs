@@ -4,7 +4,7 @@
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { dirname, join, relative, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { codeOnly, langOf } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
@@ -80,8 +80,12 @@ const warnings = []
 // dirname, nicht "alles vor dem letzten Trennzeichen": zu "/INDEX.md" gehört "/", nicht der leere Pfad, der beim
 // Schreiben der Ordner des Aufrufers wäre.
 const blueprintDir = dirname(indexPath)
-// Der Blueprint-Ordner relativ zum Repo, wie git Pfade schreibt; leer, wenn er das Repo selbst ist.
-const blueprintRel = relative(resolve(repo), blueprintDir).split(sep).join('/')
+// Der Blueprint-Ordner relativ zum Repo, wie git Pfade schreibt; leer, wenn er das Repo selbst ist. Aus den Pfaden,
+// wie das Dateisystem sie schreibt: "--index DOCS/BLUEPRINTS/INDEX.md" meint unter Windows denselben Ordner, git
+// nennt seine Dateien aber "docs/blueprints/…".
+const blueprintRel = (() => {
+  try { return relative(realpathSync.native(resolve(repo)), realpathSync.native(blueprintDir)) } catch { return relative(resolve(repo), blueprintDir) }
+})().split(sep).join('/')
 const isBlueprintFile = path => (blueprintRel === '' ? !path.includes('/') : path === blueprintRel || path.startsWith(`${blueprintRel}/`))
 
 const SOURCE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt)$/i
@@ -471,6 +475,10 @@ const writeAll = outputs => {
   // Auch kein Symlink auf dem Weg dorthin: er könnte auf einen anderen Ordner des Repos zeigen,
   // und map.html landete dann auf einer gleichnamigen Datei der Anwendung.
   const below = relative(resolve(repo), blueprintDir)
+  // Die Prüfung auf Symlinks geht den Weg vom Repo zum Ordner Teil für Teil ab. Lässt sich der Ordner nicht als
+  // Weg unterhalb des Repos schreiben (etwa "\\?\C:\…" gegen "c:\…"), gäbe es nichts abzugehen: dann wird nicht
+  // geschrieben, statt eine Prüfung zu bestehen, die nichts geprüft hat.
+  if (below === '..' || below.startsWith(`..${sep}`) || isAbsolute(below)) fail(`Der Blueprint-Ordner lässt sich nicht als Pfad unter dem Repo schreiben: ${blueprintDir}. Nichts geschrieben.`)
   if (linkedPart(below.split(sep).join('/'), true) !== null) fail(`Der Blueprint-Ordner liegt hinter einem Symlink: ${blueprintDir}. Nichts geschrieben.`)
   for (const [path] of outputs) {
     let isDir = false, isLinked = false
@@ -576,10 +584,12 @@ function checkBlueprints() {
   const ignored = path => { try { git('check-ignore', '-q', path); return true } catch { return false } }
   // Bezeichner aus allen versionierten Textdateien (auch Kommentare, csproj, Dockerfile, YAML) und alle Dateinamen ohne Endung.
   const tokens = new Set()
-  const TEXT_FILE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt|csproj|fsproj|props|targets|json|ya?ml|toml|xml|config|sh|ps1|conf|env|example|sql|html|css|md)$|(^|\/)(Dockerfile[^/]*|Makefile|\.env[^/]*)$/i
+  const TEXT_FILE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt|csproj|fsproj|props|targets|json|ya?ml|toml|xml|config|sh|ps1|conf|env|example|sql|html|css|md|txt)$|(^|\/)(Dockerfile[^/]*|Makefile|\.env[^/]*)$/i
   for (const path of tracked) {
+    // Der Blueprint belegt sich nicht selbst, auch nicht mit dem Namen einer seiner Dateien.
+    if (isBlueprintFile(path)) continue
     for (const part of path.split('/')) tokens.add(part.replace(/\..*$/, ''))
-    if (!TEXT_FILE.test(path) || SKIP.test(path) || isBlueprintFile(path)) continue
+    if (!TEXT_FILE.test(path) || SKIP.test(path)) continue
     try { for (const m of readFileSync(join(repo, path), 'utf8').matchAll(/\b[A-Za-z_]\w{2,}\b/g)) tokens.add(m[0]) } catch {}
   }
   for (const f of features) {

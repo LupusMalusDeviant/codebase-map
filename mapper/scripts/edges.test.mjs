@@ -1059,6 +1059,51 @@ describe('the blueprint folder, wherever it lies and however it is named', () =>
     assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: KeptService/)
   })
 
+  test('--check: the name of a file in the blueprint folder is no evidence, a plain text file elsewhere is', t => {
+    const { root } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'docs/blueprints/docs.md': '# docs\n\nUses `RemovedService` and `KeptService`.\n',
+      'docs/blueprints/RemovedService.md': 'left over\n',
+      'notes/evidence.txt': 'KeptService is described here.\n',
+    })
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--check'], { encoding: 'utf8' })
+    assert.match(ran.stdout, /Bezeichner nicht im Code: RemovedService/)
+    assert.doesNotMatch(ran.stdout, /Bezeichner nicht im Code: KeptService/)
+  })
+
+  test('Windows: --index in another case names the same folder; its files are still no evidence', t => {
+    if (process.platform !== 'win32') { t.skip('needs a file system that does not tell case apart'); return }
+    const { root } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'docs/blueprints/docs.md': '# docs\n\nUses `RemovedService`.\n',
+    })
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', 'DOCS/BLUEPRINTS/INDEX.md', '--check'], { encoding: 'utf8' })
+    assert.match(ran.stdout, /Bezeichner nicht im Code: RemovedService/)
+  })
+
+  test('Windows: an index named with the long-path prefix does not get past the symlink check', t => {
+    if (process.platform !== 'win32') { t.skip('the \\\\?\\ prefix is a Windows matter'); return }
+    const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' })
+    const web = join(root, 'web')
+    mkdirSync(web)
+    writeFileSync(join(web, 'INDEX.md'), readFileSync(join(root, 'docs/blueprints/INDEX.md')))
+    writeFileSync(join(web, 'map.html'), 'the application')
+    try {
+      symlinkSync(web, join(root, 'docs/linked'), 'junction')
+    } catch (error) {
+      t.skip(`no junctions here (${error.code})`)
+      return
+    }
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--index', `\\\\?\\${root}\\docs\\linked\\INDEX.md`, '--html'], { encoding: 'utf8' })
+    const page = readFileSync(join(web, 'map.html'), 'utf8')
+    const wrote = existsSync(join(web, 'edges.json'))
+    rmSync(join(root, 'docs/linked'), { recursive: true })
+    assert.equal(ran.status, 2, ran.stdout)
+    assert.match(ran.stderr, /Nichts geschrieben/)
+    assert.equal(page, 'the application')
+    assert.equal(wrote, false)
+  })
+
   test('Windows: the drive letter in another case is the same drive, the outputs are written', t => {
     if (process.platform !== 'win32') { t.skip('drive letters are a Windows matter'); return }
     const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' })
