@@ -238,7 +238,7 @@ export const buildMap = (index: string, features: Record<string, string>, edgesT
     file === null
       ? edgesText === null ? null : 'unreadable'
       : file.commit !== null && stamp !== null && !file.commit.startsWith(stamp) ? 'other-stand' : null
-  return { features: list, edges, source: file === null ? 'mermaid' : 'json', note, hasPage: false, confluence: parseConfluence(index) }
+  return { features: list, edges, source: file === null ? 'mermaid' : 'json', note, hasPage: false, dir: BLUEPRINT_DIR, confluence: parseConfluence(index) }
 }
 
 const slash = (path: string) => path.replace(/\\/g, '/')

@@ -172,6 +172,18 @@ describe('Codebase Map', () => {
     const map = held.get('map') as any
     expect(map?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
     expect(map.hasPage).toBe(true)
+    // the folder as it was found: a path built from it exists on a file system that tells case apart
+    expect(map.dir).toBe('Docs/blueprints')
+    expect(`/w/${map.dir}/${map.features[0].slug}.md` in files).toBe(true)
+  })
+
+  test('the map names its folder: docs/blueprints in the usual case', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any).dir).toBe('docs/blueprints')
   })
 
   test('an index named "index.md" is found too, and is not taken for a feature', async ($: any, on: any) => {
