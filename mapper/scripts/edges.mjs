@@ -73,7 +73,8 @@ for (let i = 0; i < featureLines.length; i++) {
   const line = featureLines[i]
   // Kopfzeile (die Zeile über der Trennlinie) und Trennlinie sind keine Features.
   if (!line.startsWith('|') || isRule(line) || isRule(featureLines[i + 1])) continue
-  // Zellen zwischen den Strichen; verlangt sind Name, Kurzbeschreibung und eine dritte Zelle, die mit "|" endet.
+  // Zellen zwischen den Strichen; verlangt sind ein Name, die Zelle der Kurzbeschreibung (sie darf leer sein,
+  // wie bisher) und eine dritte Zelle, die mit "|" endet.
   const cells = line.split('|').slice(1)
   const row = cells.length >= 4 && cells[0].trim() !== '' ? cells : null
   // Ein ganzer Markdown-Link: [Text](Ziel). Nur ein Ziel "./<slug>.md" ist ein Feature.
@@ -467,6 +468,9 @@ if (check) {
   }
 }
 if (flag('--json')) {
+  // stdout bleibt reines JSON in der alten Form; die Warnungen gehen wie im anderen Zweig auf stderr,
+  // sonst bliebe etwa eine nicht aufgeräumte Hilfsdatei ungenannt.
+  for (const w of warnings) console.error(w)
   await emit(`${JSON.stringify({ sources: sources.length, assigned: owner.size, unassigned, doubled, edges: rows, check }, null, 1)}\n`)
   process.exit(0)
 }

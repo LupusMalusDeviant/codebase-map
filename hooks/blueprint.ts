@@ -33,8 +33,9 @@ const section = (text: string, heading: RegExp): string => {
 const norm = (name: string) => name.toLowerCase().replace(/[^a-z0-9äöüß]+/g, '')
 
 // Feature-Zeilen der INDEX-Tabelle: | Name | Kurzbeschreibung | [slug.md](./slug.md) |
+// Auch eingerückt: edges.mjs liest solche Zeilen, und das Pane muss dieselben Features sehen.
 export const parseIndexRows = (index: string) =>
-  [...index.matchAll(/^\|\s*([^|\n]+?)\s*\|\s*([^|\n]*?)\s*\|[^|\n]*\]\(\.\/([^)\s]+?)\.md\)[^|\n]*\|/gm)]
+  [...index.matchAll(/^[ \t]*\|\s*([^|\n]+?)\s*\|\s*([^|\n]*?)\s*\|[^|\n]*\]\(\.\/([^)\s]+?)\.md\)[^|\n]*\|/gm)]
     .map(([, name = '', summary = '', slug = '']) => ({ name, summary, slug }))
     .filter(row => row.slug !== '')
 

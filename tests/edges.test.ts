@@ -197,6 +197,24 @@ describe('edges.json in the map', () => {
     expect(joined).toBe('`a`, `` `x ``, ``` y`` ```')
   })
 
+  // edges.mjs reads indented rows; the pane has to see the same features, or it shows an empty map beside valid data.
+  test('an indented feature table gives the same map as one at the margin', () => {
+    const indented = INDEX.replace(/^\|/gm, '  |')
+    expect(indented).not.toBe(INDEX)
+    for (const edges of [edgesJson(), null]) {
+      const plain = buildMap(INDEX, FEATURES, edges)
+      const map = buildMap(indented, FEATURES, edges)
+      expect(map.features.map(f => f.slug)).toEqual(['bestellung', 'lager', 'protokoll', 'versand'])
+      expect(map.features.map(f => f.deps)).toEqual(plain.features.map(f => f.deps))
+      expect(map.features[0]?.deps).toEqual(['lager', 'versand'])
+      expect(map.features[0]?.globs).toEqual(plain.features[0]?.globs)
+      expect(map.source).toBe(plain.source)
+      expect(map.note).toBe(null)
+    }
+    // tabs too
+    expect(buildMap(INDEX.replace(/^\|/gm, '\t|'), FEATURES, edgesJson()).features.length).toBe(4)
+  })
+
   test('a kind named twice is a schema error, as the script sees it too', () => {
     const edge = { from: 'a', to: 'b', kinds: ['type', 'type'], via: [], proof: 'x.ts:1' }
     expect(parseEdgesFile(edgesJson({ edges: [edge] }))).toBe(null)

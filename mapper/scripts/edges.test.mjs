@@ -421,6 +421,27 @@ describe('edges.mjs, the ways it must not fail', () => {
     assert.deepEqual(slugs, ['bestellung', 'lager', 'protokoll'])
   })
 
+  test('a feature without a summary is a feature, as it always was', () => {
+    for (const cell of ['', '   ']) {
+      writeFileSync(index(), INDEX.replace('| Lager & "Bestand" | Führt den Bestand |', `| Lager |${cell}|`))
+      const ran = run('--write')
+      const lager = readEdges().features[1]
+      writeFileSync(index(), INDEX)
+      assert.equal(ran.status, 0, ran.stderr)
+      assert.deepEqual([lager.slug, lager.name, lager.summary], ['lager', 'Lager', ''])
+    }
+    run('--write')
+  })
+
+  test('with --json the warnings still go to stderr, and stdout stays JSON alone', () => {
+    writeFileSync(index(), `${INDEX}| [Fremd](./fremd.md) | \`src/fremd/**\` | fach |\n`)
+    const ran = run('--json')
+    writeFileSync(index(), INDEX)
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.match(ran.stderr, /Zuordnung nennt fremd\.md/)
+    assert.deepEqual(Object.keys(JSON.parse(ran.stdout)), ['sources', 'assigned', 'unassigned', 'doubled', 'edges', 'check'])
+  })
+
   test('--check names an edges.json the pane would refuse, also when only commit or isDirty is wrong', () => {
     run('--write')
     const file = readEdges()
