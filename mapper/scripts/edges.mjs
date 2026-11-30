@@ -4,11 +4,12 @@
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
-import { join, relative, resolve, sep } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 
 import { codeOnly, langOf } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
 import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
+import { isWithinBy } from './within.mjs'
 import { writeOutputs } from './write-outputs.mjs'
 
 const GENERATOR = 'edges.mjs 0.5.0'
@@ -55,6 +56,9 @@ const trueCase = (base, parts) => {
   return out.join('/')
 }
 // Gesucht wird nur ohne --index.
+// Liegt `target` in `root` (oder ist es `root`)? Über den relativen Pfad, nicht über den Textanfang: ein Repo im
+// Wurzelordner eines Laufwerks ("X:\", "/") endet schon auf dem Trennzeichen.
+const isWithin = (root, target) => isWithinBy(relative, isAbsolute, sep, root, target)
 const givenIndex = option('--index', null)
 const indexPath = resolve(repo, givenIndex ?? trueCase(resolve(repo), ['docs', 'blueprints', 'INDEX.md']))
 if (!existsSync(indexPath)) {
@@ -66,7 +70,7 @@ if (!existsSync(indexPath)) {
 if (givenIndex === null) {
   let isInside = false
   try {
-    isInside = realpathSync(indexPath).startsWith(realpathSync(resolve(repo)) + sep)
+    isInside = isWithin(realpathSync(resolve(repo)), realpathSync(indexPath))
   } catch {}
   if (!isInside) {
     console.error(`Der INDEX liegt nicht im Repo (Symlink?): ${indexPath}\nNichts gelesen. Mit --index <pfad> lässt sich ein INDEX ausserhalb ausdrücklich angeben.`)
@@ -456,8 +460,7 @@ const writeAll = outputs => {
   // Geschrieben wird nur in einen Ordner, der wirklich im Repo liegt (auch nach Auflösen von Symlinks).
   const inside = (() => {
     try {
-      const root = realpathSync(resolve(repo)), dir = realpathSync(blueprintDir)
-      return dir === root || dir.startsWith(root + sep)
+      return isWithin(realpathSync(resolve(repo)), realpathSync(blueprintDir))
     } catch { return false }
   })()
   if (!inside) fail(`Der Blueprint-Ordner liegt nicht im Repo: ${blueprintDir}. Nichts geschrieben.`)

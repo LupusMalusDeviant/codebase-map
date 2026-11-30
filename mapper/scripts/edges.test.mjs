@@ -4,13 +4,14 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawnSync } from 'node:child_process'
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, posix, win32 } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 import { codeOnly } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
 import { anchorsOf, renderPage } from './map-page.mjs'
+import { isWithinBy } from './within.mjs'
 import { writeOutputs } from './write-outputs.mjs'
 
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'edges.mjs')
@@ -1024,6 +1025,31 @@ describe('shipped libraries and the name of the folder (found on a real repo)', 
     assert.ok(readdirSync(join(root, 'Docs/blueprints')).includes('edges.json'))
     const checked = spawnSync(process.execPath, [SCRIPT, root, '--check'], { encoding: 'utf8' })
     assert.equal(checked.status, 0, checked.stdout + checked.stderr)
+  })
+})
+
+describe('inside the repo or not', () => {
+  const win = (root, target) => isWithinBy(win32.relative, win32.isAbsolute, win32.sep, root, target)
+  const unix = (root, target) => isWithinBy(posix.relative, posix.isAbsolute, posix.sep, root, target)
+
+  test('a repo in the root of a drive or of the file system contains its files', () => {
+    assert.equal(win('X:\\', 'X:\\docs\\blueprints\\INDEX.md'), true)
+    assert.equal(win('X:\\', 'X:\\docs\\blueprints'), true)
+    assert.equal(unix('/', '/docs/blueprints/INDEX.md'), true)
+  })
+
+  test('below, the folder itself, a name that only begins with two dots', () => {
+    assert.equal(win('X:\\repo', 'X:\\repo\\docs\\INDEX.md'), true)
+    assert.equal(win('X:\\repo', 'X:\\repo'), true)
+    assert.equal(unix('/repo', '/repo/..docs/INDEX.md'), true)
+  })
+
+  test('above, beside with the same beginning, on another drive: outside', () => {
+    assert.equal(win('X:\\repo', 'X:\\INDEX.md'), false)
+    assert.equal(win('X:\\repo', 'X:\\repo-other\\docs\\INDEX.md'), false)
+    assert.equal(win('X:\\repo', 'Y:\\repo\\docs\\INDEX.md'), false)
+    assert.equal(unix('/repo', '/repo-other/docs/INDEX.md'), false)
+    assert.equal(unix('/repo', '/'), false)
   })
 })
 
