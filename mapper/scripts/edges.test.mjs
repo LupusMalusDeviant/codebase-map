@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path'
 import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
+import { codeOnly } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
 import { anchorsOf, renderPage } from './map-page.mjs'
 import { writeOutputs } from './write-outputs.mjs'
@@ -823,7 +824,81 @@ describe('what counts as a use (found on a real repo)', () => {
   })
 })
 
+// What is left of a text as code: the words in it. Same length and same lines as the source, always.
+const wordsOf = (text, path) => {
+  const out = codeOnly(text, text, path)
+  assert.equal(out.length, text.length, 'same length')
+  assert.equal(out.replace(/[^\n]/g, ''), text.replace(/[^\n]/g, ''), 'same lines')
+  return out.match(/[A-Za-z_]\w*/g) ?? []
+}
+
+describe('codeOnly: what stays of a source text as code', () => {
+  test('Python: plain, prefixed and triple-quoted strings go, the expression in an f-string stays', () => {
+    assert.deepEqual(wordsOf('note = "Document"\nother = \'Document\'\n', 'a.py'), ['note', 'other'])
+    assert.deepEqual(wordsOf('a = rb"Document"\nb = """Document\nFolder"""\nc = 1  # Document\n', 'a.py'), ['a', 'b', 'c'])
+    assert.deepEqual(wordsOf('a = f"x {Document.name} y {{Folder}} {n:#x}"\nb = Token\n', 'a.py'), ['a', 'Document', 'name', 'n', 'x', 'b', 'Token'])
+  })
+
+  test('escaped interpolation markers are text: {{…}} in C# and Python, \\${…} in JavaScript and Kotlin', () => {
+    assert.deepEqual(wordsOf('var a = $"{{Document}}";', 'a.cs'), ['var', 'a'])
+    assert.deepEqual(wordsOf('const a = `\\${Document}`', 'a.ts'), ['const', 'a'])
+    assert.deepEqual(wordsOf('val a = "\\${Document} $Folder ${Token.x}"', 'a.kt'), ['val', 'a', 'Folder', 'Token', 'x'])
+    assert.deepEqual(wordsOf('var a = $$"""{Document} {{Folder}}""";', 'a.cs'), ['var', 'a', 'Folder'])
+  })
+
+  test('strings and comments inside an interpolation are still strings and comments', () => {
+    assert.deepEqual(wordsOf('const a = `${"Document"} ${1 /* Folder */} ${Token}`', 'a.ts'), ['const', 'a', 'Token'])
+    assert.deepEqual(wordsOf('var a = $"{Get("Document")} x";', 'a.cs'), ['var', 'a', 'Get'])
+    assert.deepEqual(wordsOf('const a = `a ${b ? `Document ${Folder}` : c} d`', 'a.ts'), ['const', 'a', 'b', 'Folder', 'c'])
+  })
+
+  test('nested braces do not end the interpolation early', () => {
+    assert.deepEqual(wordsOf('var a = $"{Document.Name + new { Value = 1 }} Folder";', 'a.cs'), ['var', 'a', 'Document', 'Name', 'new', 'Value'])
+    assert.deepEqual(wordsOf('const a = `${[1].map(x => { return Document })} Folder`', 'a.ts'), ['const', 'a', 'map', 'x', 'return', 'Document'])
+  })
+
+  test('a JavaScript string that goes on behind a backslash at the end of the line is one string', () => {
+    assert.deepEqual(wordsOf('const a = "one \\\nDocument"\nconst b = Folder\n', 'a.js'), ['const', 'a', 'const', 'b', 'Folder'])
+  })
+
+  test('a quote inside a regular expression does not shift what counts as a string', () => {
+    assert.deepEqual(wordsOf('const re = /"/; const x = "Document";', 'a.js'), ['const', 're', 'const', 'x'])
+    assert.deepEqual(wordsOf('if (/[/"]/.test(s)) y = "Document"', 'a.js'), ['if', 'test', 's', 'y'])
+    assert.deepEqual(wordsOf('const half = total / 2; const x = "Document" / Folder', 'a.js'), ['const', 'half', 'total', 'const', 'x', 'Folder'])
+  })
+
+  test('a string that does not end in its line hides the rest of the line, not the next one', () => {
+    assert.deepEqual(wordsOf('const a = "Document\nconst b = Folder\n', 'a.js'), ['const', 'a', 'const', 'b', 'Folder'])
+    assert.deepEqual(wordsOf('<p>Don\'t Document</p>\n<Folder />\n', 'a.tsx'), ['p', 'Don', 'Folder'])
+  })
+
+  test('C#: raw strings with longer delimiters, verbatim strings, characters', () => {
+    assert.deepEqual(wordsOf('var s = """"some """ Document """";\nvar t = Folder;', 'a.cs'), ['var', 's', 'var', 't', 'Folder'])
+    assert.deepEqual(wordsOf('var s = @"C:\\Document\\"; var t = @"a ""Folder"" b"; var u = Token;', 'a.cs'), ['var', 's', 'var', 't', 'var', 'u', 'Token'])
+    assert.deepEqual(wordsOf("var c = '\"'; var d = \"Document\"; var e = '\\''; var f = Folder;", 'a.cs'), ['var', 'c', 'var', 'd', 'var', 'e', 'var', 'f', 'Folder'])
+    assert.deepEqual(wordsOf('var s = "http://x/Document"; var t = Folder; // Token', 'a.cs'), ['var', 's', 'var', 't', 'Folder'])
+  })
+
+  test('Go and Java: raw strings, text blocks, runes', () => {
+    assert.deepEqual(wordsOf('a := `Document\n"Folder`\nb := Token\n', 'a.go'), ['a', 'b', 'Token'])
+    assert.deepEqual(wordsOf('String a = """\n  Document "x"\n  """;\nchar c = \'"\';\nFolder f;', 'A.java'), ['String', 'a', 'char', 'c', 'Folder', 'f'])
+  })
+
+  test('Razor: behind "@:" only expressions stay, and "@@" is a literal "@"', () => {
+    assert.deepEqual(wordsOf('@:literal @@Document and @Folder.Name\n<b TItem="Token"></b>\n', 'a.cshtml'), ['Folder', 'Name', 'b', 'TItem', 'Token', 'b'])
+  })
+})
+
 describe('shipped libraries and the name of the folder (found on a real repo)', () => {
+  test('an index named "index.md" is found without --index', t => {
+    const { root } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' })
+    renameSync(join(root, 'docs/blueprints/INDEX.md'), join(root, 'docs/blueprints/_i.md'))
+    renameSync(join(root, 'docs/blueprints/_i.md'), join(root, 'docs/blueprints/index.md'))
+    const ran = spawnSync(process.execPath, [SCRIPT, root, '--json'], { encoding: 'utf8' })
+    assert.equal(ran.status, 0, ran.stderr)
+    assert.deepEqual(JSON.parse(ran.stdout).unassigned, [])
+  })
+
   test('wwwroot/lib and minified files are no sources: not unassigned, no edges from them', t => {
     const { data } = scratchRepo(t, ['docs'], {
       'src/docs/a.ts': 'export class Alpha {}\n',

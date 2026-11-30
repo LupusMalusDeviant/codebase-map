@@ -174,6 +174,15 @@ describe('Codebase Map', () => {
     expect(map.hasPage).toBe(true)
   })
 
+  test('an index named "index.md" is found too, and is not taken for a feature', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/index.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any)?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
+  })
+
   test('two folders that differ only in case: the exact name wins, a wrong guess is not made', async ($: any, on: any) => {
     const files: Record<string, string> = {
       '/w/Docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',

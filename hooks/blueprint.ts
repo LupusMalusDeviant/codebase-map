@@ -1,7 +1,8 @@
 import type { EdgeKind, EdgesFile, FeatureRole, MapData, MapEdge, MapFeature } from '../types'
 
 export const BLUEPRINT_DIR = 'docs/blueprints'
-export const INDEX_PATH = `${BLUEPRINT_DIR}/INDEX.md`
+export const INDEX_FILE = 'INDEX.md'
+export const INDEX_PATH = `${BLUEPRINT_DIR}/${INDEX_FILE}`
 export const EDGES_PATH = `${BLUEPRINT_DIR}/edges.json`
 export const PAGE_PATH = `${BLUEPRINT_DIR}/map.html`
 

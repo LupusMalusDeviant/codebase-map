@@ -6,6 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
+import { codeOnly, langOf } from './code-only.mjs'
 import { schemaError } from './edges-schema.mjs'
 import { MAX_EDGES, MAX_FEATURES, renderPage } from './map-page.mjs'
 import { writeOutputs } from './write-outputs.mjs'
@@ -200,47 +201,6 @@ const strip = (text, path) => {
   return /\.(razor|cshtml)$/i.test(path) ? code.replace(/>([^<@{}]*)</g, (m, inner) => `>${blank(inner)}<`) : code
 }
 
-// Für die Suche nach Nutzungen: zusätzlich der Inhalt von Zeichenketten weg. Ein Typname in einer Logmeldung oder
-// einer Übersetzungstabelle ("Document" => "Dokument") ist keine Abhängigkeit. Zeilen und Spalten bleiben erhalten.
-// Stehen bleibt, was in einer Zeichenkette Code ist: {…} in $"…" und f"…", ${…} in `…` und in Kotlin.
-// Kommentare und Zeichenketten in einem Durchgang, damit "http://…" nicht als Kommentar endet.
-// Razor: Attributwerte sind dort oft Code (TItem="Document"), darum bleiben Zeichenketten stehen; leer wird nur
-// der Fliesstext hinter "@:" bis auf die @-Ausdrücke darin.
-const space = m => m.replace(/[^\n]/g, ' ')
-const keeping = (m, holes) => {
-  let out = ''
-  let last = 0
-  for (const h of m.matchAll(holes)) {
-    out += space(m.slice(last, h.index)) + h[0]
-    last = h.index + h[0].length
-  }
-  return out + space(m.slice(last))
-}
-const COMMENT = String.raw`\/\*[\s\S]*?\*\/|\/\/[^\n]*`
-const DQ = String.raw`"(?:[^"\\\n]|\\.)*"`
-const SQ = String.raw`'(?:[^'\\\n]|\\.)*'`
-const TOKENS = {
-  cs: new RegExp(String.raw`${COMMENT}|\$*"""[\s\S]*?"""|\$?@\$?"(?:[^"]|"")*"|\$?${DQ}|${SQ}`, 'g'),
-  ts: new RegExp(String.raw`${COMMENT}|${DQ}|${SQ}|` + '`(?:[^`\\\\]|\\\\.)*`', 'g'),
-  go: new RegExp(String.raw`${COMMENT}|${DQ}|${SQ}|` + '`[^`]*`', 'g'),
-  py: new RegExp(String.raw`#[^\n]*|\b[rRbBfFuU]{0,2}("""|''')[\s\S]*?\1|\b[rRbBfFuU]{0,2}${DQ}|\b[rRbBfFuU]{0,2}${SQ}`, 'g'),
-  java: new RegExp(String.raw`${COMMENT}|"""[\s\S]*?"""|${DQ}|${SQ}`, 'g'),
-}
-const BRACES = /\{[^{}"\n]*\}/g
-const DOLLAR = /\$\{[^}]*\}/g
-const codeOnly = (raw, stripped, path) => {
-  if (/\.(razor|cshtml)$/i.test(path)) return stripped.replace(/@:[^\n]*/g, m => keeping(m, /@(?:\([^)\n]*\)|[A-Za-z_][\w.]*(?:\([^)\n]*\))?)/g))
-  const lang = langOf(path)
-  return raw.replace(TOKENS[lang], m => {
-    if (m.startsWith('/') || m.startsWith('#')) return space(m)
-    if (lang === 'cs' && /^@?\$/.test(m)) return keeping(m, BRACES)
-    if (lang === 'py' && /^[A-Za-z]*[fF][A-Za-z]*["']/.test(m)) return keeping(m, BRACES)
-    if (lang === 'ts' && m.startsWith('`')) return keeping(m, DOLLAR)
-    if (/\.kt$/i.test(path) && m.startsWith('"')) return keeping(m, /\$\{[^}]*\}|\$[A-Za-z_]\w*/g)
-    return space(m)
-  })
-}
-
 const declared = new Map() // Name -> [{slug, path, line, kind}]
 const implementsOf = new Map() // Interface -> Set(slug)
 const texts = new Map()
@@ -254,7 +214,6 @@ const DECL = {
   py: /^class\s+([A-Za-z_]\w*)\s*(\([^)]*\))?/gm,
   java: /^[ \t]*(?:public\s+|protected\s+)?(?:abstract\s+|final\s+|sealed\s+)*(class|interface|enum|record)\s+([A-Z]\w*)([^{\n]*)/gm,
 }
-const langOf = path => (/\.(cs|razor|cshtml)$/i.test(path) ? 'cs' : /\.(ts|tsx|js|jsx|mjs|cjs)$/i.test(path) ? 'ts' : /\.go$/i.test(path) ? 'go' : /\.py$/i.test(path) ? 'py' : 'java')
 const addDecl = (name, entry) => (declared.get(name) ?? declared.set(name, []).get(name)).push(entry)
 const addImpl = (iface, slug) => (implementsOf.get(iface) ?? implementsOf.set(iface, new Set()).get(iface)).add(slug)
 const baseNames = list => [...list.matchAll(/([A-Z]\w*)(?:<[^>]*>)?/g)].map(m => m[1])

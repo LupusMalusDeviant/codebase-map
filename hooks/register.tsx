@@ -5,6 +5,7 @@ import type { BlueprintStatus, MapData, MapEdge, MapFeature } from '../types'
 import {
   BLUEPRINT_DIR,
   CODE_ONLY,
+  INDEX_FILE,
   INDEX_PATH,
   blueprintSlugOf,
   buildMap,
@@ -65,18 +66,20 @@ const checkStatus = async ($: EngineInterface, root: string, index: string): Pro
 
 // Der Blueprint-Ordner in der Schreibweise, in der er im Repo liegt (etwa "Docs/blueprints"). Gefragt wird erst,
 // wenn docs/blueprints/INDEX.md nicht gefunden wurde: ein Dateisystem, das Gross und Klein unterscheidet.
-const locate = async ($: EngineInterface, root: string): Promise<string> => {
-  const dirs = async (path: string) =>
-    (await $.fs.list(path).catch(() => [])).filter(entry => entry.kind === 'dir').map(entry => entry.name)
+// Ebenso der Name der INDEX-Datei (etwa "index.md"), wie ihn auch das Skript auflöst.
+const locate = async ($: EngineInterface, root: string): Promise<{ dir: string; file: string }> => {
+  const names = async (path: string, kind: 'dir' | 'file') =>
+    (await $.fs.list(path).catch(() => [])).filter(entry => entry.kind === kind).map(entry => entry.name)
   const [wantTop = 'docs', wantSub = 'blueprints'] = BLUEPRINT_DIR.split('/')
-  const top = nameIn(await dirs(root), wantTop)
-  return `${top}/${nameIn(await dirs(join(root, top)), wantSub)}`
+  const top = nameIn(await names(root, 'dir'), wantTop)
+  const dir = `${top}/${nameIn(await names(join(root, top), 'dir'), wantSub)}`
+  return { dir, file: nameIn(await names(join(root, dir), 'file'), INDEX_FILE) }
 }
 
-const loadMap = async ($: EngineInterface, root: string, index: string, dir: string): Promise<MapData> => {
+const loadMap = async ($: EngineInterface, root: string, index: string, dir: string, file: string): Promise<MapData> => {
   const features: Record<string, string> = {}
   for (const entry of await $.fs.list(join(root, dir))) {
-    if (entry.kind === 'file' && entry.name.endsWith('.md') && entry.name !== 'INDEX.md') {
+    if (entry.kind === 'file' && entry.name.endsWith('.md') && entry.name.toLowerCase() !== file.toLowerCase()) {
       features[entry.name.slice(0, -3)] = await $.fs.read(join(root, `${dir}/${entry.name}`))
     }
   }
@@ -115,10 +118,14 @@ const unwireClaudeMd = async ($: EngineInterface, root: string, lang: Lang) => {
 const refresh = async ($: EngineInterface, isWiring: boolean, lang: Lang) => {
   const root = await $.session.root()
   let dir = BLUEPRINT_DIR
+  let file = INDEX_FILE
   let index = await readOrNull($, join(root, INDEX_PATH)).catch(() => null)
   if (index === null) {
-    dir = await locate($, root)
-    if (dir !== BLUEPRINT_DIR) index = await readOrNull($, join(root, `${dir}/INDEX.md`)).catch(() => null)
+    const found = await locate($, root)
+    if (`${found.dir}/${found.file}` !== INDEX_PATH) {
+      index = await readOrNull($, join(root, `${found.dir}/${found.file}`)).catch(() => null)
+      if (index !== null) ({ dir, file } = found)
+    }
   }
   if (index === null) {
     if ((await read($, status)) !== null) await update($, status, () => null)
@@ -127,7 +134,7 @@ const refresh = async ($: EngineInterface, isWiring: boolean, lang: Lang) => {
   }
   const [nextStatus, nextMap] = await Promise.all([
     checkStatus($, root, index).catch(() => null),
-    loadMap($, root, index, dir).catch(() => null),
+    loadMap($, root, index, dir, file).catch(() => null),
   ])
   if (!same(await read($, status), nextStatus)) await update($, status, () => nextStatus)
   if (!same(await read($, mapData), nextMap)) await update($, mapData, () => nextMap)
