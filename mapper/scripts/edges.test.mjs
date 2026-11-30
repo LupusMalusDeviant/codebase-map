@@ -742,6 +742,111 @@ describe('a target that is a symlink', () => {
   })
 })
 
+// Ein eigenes kleines Repo je Fall: Zuordnung "<slug> -> src/<slug>/**", dazu die genannten Dateien.
+const scratchRepo = (t, slugs, files, dir = 'docs/blueprints') => {
+  const root = mkdtempSync(join(tmpdir(), 'edges-real-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const index = `# Blueprint\n\n## Features\n\n| Feature | Kurzbeschreibung | Blueprint |\n|---|---|---|\n${slugs.map(s => `| ${s} | x | [${s}.md](./${s}.md) |`).join('\n')}\n\n## Zuordnung\n\n| Feature | Pfade | Rolle |\n|---|---|---|\n${slugs.map(s => `| [${s}](./${s}.md) | \`src/${s}/**\` | fach |`).join('\n')}\n`
+  const all = { [`${dir}/INDEX.md`]: index, ...Object.fromEntries(slugs.map(s => [`${dir}/${s}.md`, `# ${s}\n`])), ...files }
+  for (const [path, text] of Object.entries(all)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true })
+    writeFileSync(join(root, path), text, 'utf8')
+  }
+  const inRepo = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' })
+  inRepo('init', '-q')
+  inRepo('add', '-A')
+  inRepo('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-q', '-m', 'init')
+  const ran = spawnSync(process.execPath, [SCRIPT, root, '--json'], { encoding: 'utf8' })
+  return { root, ran, data: ran.status === 0 ? JSON.parse(ran.stdout) : null }
+}
+const pairs = data => data.edges.map(e => `${e.from}>${e.to}:${e.via.join(',')}`)
+
+describe('what counts as a use (found on a real repo)', () => {
+  const TYPES = {
+    'src/docs/Document.cs': 'namespace A;\npublic class Document { }\npublic class Folder { }\npublic class UploadToken { }\npublic class Papierkorb { }\n',
+    'src/chat/hub.ts': 'export class ChatHub {}\n',
+  }
+
+  test('a type name inside a string is no use: a translation table, a log line, a console message', t => {
+    const { data } = scratchRepo(t, ['docs', 'audit', 'chat'], {
+      ...TYPES,
+      'src/audit/AuditLogEntry.cs': 'namespace A;\npublic class AuditLogEntry {\n  string Name(string t) => t switch {\n    "Document" => "Dokument",\n    "Folder" => "Ordner",\n    "Token" or "UploadToken" => "Upload-Link",\n    _ => t };\n  void Log() => _logger.LogInformation("Erstelle Document: {Path}", 1);\n  string V = @"C:\\Folder\\";\n  char Q = \'"\';\n  string R = """\n    Document and Folder\n    """;\n}\n',
+      'src/audit/layout.js': "console.debug('ChatHub reconnected')\nconst t = `ChatHub is down`\n",
+    })
+    assert.deepEqual(pairs(data), [])
+  })
+
+  test('code inside a string still counts: {…} in $"…" and ${…} in a template', t => {
+    const { data } = scratchRepo(t, ['docs', 'audit', 'chat'], {
+      ...TYPES,
+      'src/audit/Note.cs': 'namespace A;\npublic class Note {\n  string S => $"Folder: {nameof(Document)} here";\n}\n',
+      'src/audit/layout.ts': 'export const t = () => `hub ${ChatHub.name} is up`\n',
+    })
+    assert.deepEqual(pairs(data), ['audit>chat:ChatHub', 'audit>docs:Document'])
+  })
+
+  test('a use after a string on the same line and behind "//" inside a string is still found', t => {
+    const { data } = scratchRepo(t, ['docs', 'audit'], {
+      ...TYPES,
+      'src/audit/Link.cs': 'namespace A;\npublic class Link {\n  object O = Make("http://example.invalid/x", new Document());\n  object P = Make("it\'s", new Folder());\n}\n',
+    })
+    assert.deepEqual(pairs(data), ['audit>docs:Document,Folder'])
+  })
+
+  test('running text behind "@:" in a view is no use, an expression in it is', t => {
+    const { data } = scratchRepo(t, ['docs', 'audit'], {
+      ...TYPES,
+      'src/audit/Error.cshtml': '@if (true) {\n  @:Document nicht gefunden\n}\n',
+    })
+    assert.deepEqual(pairs(data), [])
+    const second = scratchRepo(t, ['docs', 'audit'], {
+      ...TYPES,
+      'src/audit/Error.cshtml': '@if (true) {\n  @:Document nicht gefunden: @Folder.Name\n}\n',
+    })
+    assert.deepEqual(pairs(second.data), ['audit>docs:Folder'])
+  })
+
+  test('a name that goes on with an umlaut is another word', t => {
+    const { data } = scratchRepo(t, ['docs', 'audit'], {
+      ...TYPES,
+      'src/audit/View.cshtml': '<a title="@Papierkorbübersicht">x</a>\n',
+    })
+    assert.deepEqual(pairs(data), [])
+  })
+
+  test('the proof still names the line of the use, not of the string before it', t => {
+    const { data } = scratchRepo(t, ['docs', 'audit'], {
+      ...TYPES,
+      'src/audit/Two.cs': 'namespace A;\npublic class Two {\n  string A = "Document";\n  string B = @"Document\n  Document";\n  Document D;\n}\n',
+    })
+    assert.equal(data.edges[0].proof, 'src/audit/Two.cs:6')
+  })
+})
+
+describe('shipped libraries and the name of the folder (found on a real repo)', () => {
+  test('wwwroot/lib and minified files are no sources: not unassigned, no edges from them', t => {
+    const { data } = scratchRepo(t, ['docs'], {
+      'src/docs/a.ts': 'export class Alpha {}\n',
+      'wwwroot/lib/signalr/signalr.js': 'var x = 1\n',
+      'wwwroot/lib/pdfjs/web/viewer.mjs': 'var y = 1\n',
+      'wwwroot/js/site.min.js': 'var z=1\n',
+      'wwwroot/js/site.js': 'var z = 1\n',
+    })
+    assert.deepEqual(data.unassigned, ['wwwroot/js/site.js'])
+  })
+
+  test('a folder named "Docs/blueprints" is found without --index, and its files are written there', t => {
+    const { root, ran } = scratchRepo(t, ['docs'], { 'src/docs/a.ts': 'export class Alpha {}\n' }, 'Docs/blueprints')
+    assert.equal(ran.status, 0, ran.stderr)
+    const wrote = spawnSync(process.execPath, [SCRIPT, root, '--html'], { encoding: 'utf8' })
+    assert.equal(wrote.status, 0, wrote.stderr)
+    assert.deepEqual(readdirSync(root).filter(n => /^docs$/i.test(n)), ['Docs'])
+    assert.ok(readdirSync(join(root, 'Docs/blueprints')).includes('edges.json'))
+    const checked = spawnSync(process.execPath, [SCRIPT, root, '--check'], { encoding: 'utf8' })
+    assert.equal(checked.status, 0, checked.stdout + checked.stderr)
+  })
+})
+
 describe('schema 1, as the script checks it', () => {
   const good = () => ({
     schema: 1, generator: 'edges.mjs 0.5.0', commit: null, isDirty: false, lang: 'de',
@@ -790,6 +895,16 @@ describe('the anchors of the page', () => {
     assert.ok(script.startsWith('function anchorsOf('))
     assert.doesNotThrow(() => new Function(`return function(){${script}}`))
     assert.equal(html.includes('\r'), false)
+  })
+
+  // Found on a real repo: "Dokumentenverwaltu…". The name wraps onto a second line instead.
+  test('a long feature name wraps onto two lines and is not cut after one', () => {
+    const html = renderPage({ schema: 1, generator: 't', commit: null, isDirty: false, lang: 'de', features: [], edges: [], unassigned: [], doubled: [] })
+    const rule = /\.cm-node b \{([^}]*)\}/.exec(html)?.[1] ?? ''
+    assert.match(rule, /-webkit-line-clamp: 2/)
+    assert.doesNotMatch(rule, /nowrap|ellipsis/)
+    // room for two lines of the name and the line below it
+    assert.ok(Number(/nodeH = (\d+)/.exec(html)?.[1]) >= 60)
   })
 
   test('each kind of edge has its own stroke', () => {

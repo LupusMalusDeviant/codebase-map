@@ -31,7 +31,10 @@ const boot = async ($: any, on: any, files: Record<string, string>, writes: Reco
   })
   on('fs.list', (_$: any, e: any) => {
     const dir = norm(e.path).replace(/\/$/, '') + '/'
-    return { value: Object.keys(files).filter(p => p.startsWith(dir)).map(p => ({ name: p.slice(dir.length), kind: 'file' })) }
+    // direct children only, a folder once: as the real listing gives them
+    const below = Object.keys(files).filter(p => p.startsWith(dir)).map(p => p.slice(dir.length).split('/'))
+    const names = [...new Set(below.map(parts => parts[0] as string))]
+    return { value: names.map(name => ({ name, kind: below.some(parts => parts[0] === name && parts.length > 1) ? 'dir' : 'file' })) }
   })
   on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '' } }))
   on('tool.call', () => ({ result: 'ok', text: 'ok' }))
@@ -155,6 +158,29 @@ describe('Codebase Map', () => {
     await $.command.run({ command: 'codebase-map', args: 'share' })
     expect(filled).toMatch(/blueprint/i)
     expect(filled).toMatch(/artefakt|artifact/i)
+  })
+
+  // Found on a real repo: the folder was "Docs/blueprints". A file system that tells case apart has no docs/blueprints.
+  test('a blueprint under "Docs/blueprints" is found, with its edges and its page', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/Docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/Docs/blueprints/alpha.md': '# Alpha\n',
+      '/w/Docs/blueprints/edges.json': EMPTY_EDGES,
+      '/w/Docs/blueprints/map.html': '<!doctype html>',
+    }
+    const held = await boot($, on, files, {})
+    const map = held.get('map') as any
+    expect(map?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
+    expect(map.hasPage).toBe(true)
+  })
+
+  test('two folders that differ only in case: the exact name wins, a wrong guess is not made', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/Docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/DOCS/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Beta | second | [beta.md](./beta.md) |\n',
+    }
+    const held = await boot($, on, files, {})
+    expect(held.get('map') ?? null).toBe(null)
   })
 
   test('/codebase-map answers with its usage for an unknown argument', async ($: any, on: any) => {

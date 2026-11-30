@@ -5,15 +5,14 @@ import type { BlueprintStatus, MapData, MapEdge, MapFeature } from '../types'
 import {
   BLUEPRINT_DIR,
   CODE_ONLY,
-  EDGES_PATH,
   INDEX_PATH,
-  PAGE_PATH,
   blueprintSlugOf,
   buildMap,
   codeSpan,
   codeSpans,
   featureOf,
   isDrawn,
+  nameIn,
   parseStamp,
   relativeTo,
 } from './blueprint'
@@ -64,21 +63,31 @@ const checkStatus = async ($: EngineInterface, root: string, index: string): Pro
   return commits === 0 || files === 0 ? { kind: 'fresh', head } : { kind: 'behind', head, stamp, commits, files }
 }
 
-const loadMap = async ($: EngineInterface, root: string, index: string): Promise<MapData> => {
+// Der Blueprint-Ordner in der Schreibweise, in der er im Repo liegt (etwa "Docs/blueprints"). Gefragt wird erst,
+// wenn docs/blueprints/INDEX.md nicht gefunden wurde: ein Dateisystem, das Gross und Klein unterscheidet.
+const locate = async ($: EngineInterface, root: string): Promise<string> => {
+  const dirs = async (path: string) =>
+    (await $.fs.list(path).catch(() => [])).filter(entry => entry.kind === 'dir').map(entry => entry.name)
+  const [wantTop = 'docs', wantSub = 'blueprints'] = BLUEPRINT_DIR.split('/')
+  const top = nameIn(await dirs(root), wantTop)
+  return `${top}/${nameIn(await dirs(join(root, top)), wantSub)}`
+}
+
+const loadMap = async ($: EngineInterface, root: string, index: string, dir: string): Promise<MapData> => {
   const features: Record<string, string> = {}
-  for (const entry of await $.fs.list(join(root, BLUEPRINT_DIR))) {
+  for (const entry of await $.fs.list(join(root, dir))) {
     if (entry.kind === 'file' && entry.name.endsWith('.md') && entry.name !== 'INDEX.md') {
-      features[entry.name.slice(0, -3)] = await $.fs.read(join(root, `${BLUEPRINT_DIR}/${entry.name}`))
+      features[entry.name.slice(0, -3)] = await $.fs.read(join(root, `${dir}/${entry.name}`))
     }
   }
   // edges.json ist die Quelle der Kanten; fehlt sie, liest buildMap den Mermaid-Block im INDEX.
   // Da, aber nicht lesbar (Zugriff verweigert): ein leerer Text, den buildMap als unlesbar meldet. null heisst "fehlt".
-  const edgesPath = join(root, EDGES_PATH)
+  const edgesPath = join(root, `${dir}/edges.json`)
   // Als fehlend gilt nur, was sicher nicht da ist. Scheitert schon die Frage danach, ist die Datei unlesbar,
   // auch wenn ein Leseversuch danach etwas lieferte: auf einen Zugriff, der halb geht, verlässt sich die Karte nicht.
   const isThere = await $.fs.exists(edgesPath).catch(() => null)
   const edges = isThere === false ? null : isThere === null ? '' : await $.fs.read(edgesPath).catch(() => '')
-  const hasPage = await $.fs.exists(join(root, PAGE_PATH)).catch(() => false)
+  const hasPage = await $.fs.exists(join(root, `${dir}/map.html`)).catch(() => false)
   return { ...buildMap(index, features, edges), hasPage }
 }
 
@@ -105,7 +114,12 @@ const unwireClaudeMd = async ($: EngineInterface, root: string, lang: Lang) => {
 
 const refresh = async ($: EngineInterface, isWiring: boolean, lang: Lang) => {
   const root = await $.session.root()
-  const index = await readOrNull($, join(root, INDEX_PATH)).catch(() => null)
+  let dir = BLUEPRINT_DIR
+  let index = await readOrNull($, join(root, INDEX_PATH)).catch(() => null)
+  if (index === null) {
+    dir = await locate($, root)
+    if (dir !== BLUEPRINT_DIR) index = await readOrNull($, join(root, `${dir}/INDEX.md`)).catch(() => null)
+  }
   if (index === null) {
     if ((await read($, status)) !== null) await update($, status, () => null)
     if ((await read($, mapData)) !== null) await update($, mapData, () => null)
@@ -113,7 +127,7 @@ const refresh = async ($: EngineInterface, isWiring: boolean, lang: Lang) => {
   }
   const [nextStatus, nextMap] = await Promise.all([
     checkStatus($, root, index).catch(() => null),
-    loadMap($, root, index).catch(() => null),
+    loadMap($, root, index, dir).catch(() => null),
   ])
   if (!same(await read($, status), nextStatus)) await update($, status, () => nextStatus)
   if (!same(await read($, mapData), nextMap)) await update($, mapData, () => nextMap)

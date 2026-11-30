@@ -3,7 +3,7 @@
 // Aufruf:  node edges.mjs <repo> [--index docs/blueprints/INDEX.md] [--check] [--json] [--write] [--no-mermaid]
 // Ohne Abhängigkeiten; braucht nur Node und git.
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { join, relative, resolve, sep } from 'node:path'
 
 import { schemaError } from './edges-schema.mjs'
@@ -32,7 +32,24 @@ ordnet jede Quelldatei einem Feature zu und gibt den Abschnitt "## Kanten (gepr�
   process.exit(0)
 }
 const repo = args.find((a, i) => !a.startsWith('--') && !['--index', '--lang'].includes(args[i - 1] ?? '')) ?? '.'
-const indexPath = resolve(repo, option('--index', 'docs/blueprints/INDEX.md'))
+// Ohne --index: docs/blueprints/INDEX.md, in der Schreibweise, in der der Ordner wirklich heisst (etwa
+// "Docs/blueprints"). Ein Dateisystem, das Gross und Klein unterscheidet, fände ihn sonst nicht; eines, das es
+// nicht tut, fände ihn, aber unter einem Pfad, den git anders schreibt. Je Ebene gewinnt der genaue Name, sonst
+// der eine Eintrag, der sich nur in Gross und Klein unterscheidet; bei mehreren bleibt es beim genauen Namen.
+const trueCase = (base, parts) => {
+  let at = base
+  const out = []
+  for (const want of parts) {
+    let names = []
+    try { names = readdirSync(at) } catch {}
+    const close = names.filter(n => n.toLowerCase() === want.toLowerCase())
+    const name = names.includes(want) || close.length !== 1 ? want : close[0]
+    out.push(name)
+    at = join(at, name)
+  }
+  return out.join('/')
+}
+const indexPath = resolve(repo, option('--index', trueCase(resolve(repo), ['docs', 'blueprints', 'INDEX.md'])))
 if (!existsSync(indexPath)) {
   console.error(`INDEX nicht gefunden: ${indexPath}\nErst die Feature-Tabelle und den Abschnitt "## Zuordnung" in INDEX.md schreiben, dann das Skript aufrufen.`)
   process.exit(2)
@@ -42,7 +59,9 @@ const blueprintDir = indexPath.replace(/[\\/][^\\/]+$/, '')
 
 const SOURCE = /\.(cs|razor|cshtml|ts|tsx|js|jsx|mjs|cjs|go|py|java|kt)$/i
 const TEST = /(^|\/)(tests?|__tests__|spec|testing|mocks?|fakes?)\/|\.(test|spec)\.\w+$|_test\.go$|(^|\/)test_[^/]*\.py$|Tests?\.cs$|\.Tests?\//i
-const SKIP = /(^|\/)(bin|obj|node_modules|dist|build|out|vendor|generated|\.git)\//i
+// Auch mitgelieferte fremde Bibliotheken: wwwroot/lib (ASP.NET), bower_components, third_party, und jede
+// verkleinerte Datei (*.min.js). Sie gehören zu keinem Feature und sollen nicht als "ohne Zuordnung" auffallen.
+const SKIP = /(^|\/)(bin|obj|node_modules|bower_components|dist|build|out|vendor|third[-_]?party|generated|\.git|wwwroot\/lib)\/|\.min\.(js|mjs|cjs)$/i
 const ROOT_FILE = /(^|\/)(Program|Startup)\.cs$|ServiceExtensions\.cs$|(^|\/)DependencyInjection\//
 const CROSS = /^I?(Identity|IdentityContext|Settings|SettingsService|FileSystem|Audit|AuditLog|Telemetry|Logger|Log|Clock|TimeProvider|Options|Configuration)\w*$/
 
@@ -181,9 +200,51 @@ const strip = (text, path) => {
   return /\.(razor|cshtml)$/i.test(path) ? code.replace(/>([^<@{}]*)</g, (m, inner) => `>${blank(inner)}<`) : code
 }
 
+// Für die Suche nach Nutzungen: zusätzlich der Inhalt von Zeichenketten weg. Ein Typname in einer Logmeldung oder
+// einer Übersetzungstabelle ("Document" => "Dokument") ist keine Abhängigkeit. Zeilen und Spalten bleiben erhalten.
+// Stehen bleibt, was in einer Zeichenkette Code ist: {…} in $"…" und f"…", ${…} in `…` und in Kotlin.
+// Kommentare und Zeichenketten in einem Durchgang, damit "http://…" nicht als Kommentar endet.
+// Razor: Attributwerte sind dort oft Code (TItem="Document"), darum bleiben Zeichenketten stehen; leer wird nur
+// der Fliesstext hinter "@:" bis auf die @-Ausdrücke darin.
+const space = m => m.replace(/[^\n]/g, ' ')
+const keeping = (m, holes) => {
+  let out = ''
+  let last = 0
+  for (const h of m.matchAll(holes)) {
+    out += space(m.slice(last, h.index)) + h[0]
+    last = h.index + h[0].length
+  }
+  return out + space(m.slice(last))
+}
+const COMMENT = String.raw`\/\*[\s\S]*?\*\/|\/\/[^\n]*`
+const DQ = String.raw`"(?:[^"\\\n]|\\.)*"`
+const SQ = String.raw`'(?:[^'\\\n]|\\.)*'`
+const TOKENS = {
+  cs: new RegExp(String.raw`${COMMENT}|\$*"""[\s\S]*?"""|\$?@\$?"(?:[^"]|"")*"|\$?${DQ}|${SQ}`, 'g'),
+  ts: new RegExp(String.raw`${COMMENT}|${DQ}|${SQ}|` + '`(?:[^`\\\\]|\\\\.)*`', 'g'),
+  go: new RegExp(String.raw`${COMMENT}|${DQ}|${SQ}|` + '`[^`]*`', 'g'),
+  py: new RegExp(String.raw`#[^\n]*|\b[rRbBfFuU]{0,2}("""|''')[\s\S]*?\1|\b[rRbBfFuU]{0,2}${DQ}|\b[rRbBfFuU]{0,2}${SQ}`, 'g'),
+  java: new RegExp(String.raw`${COMMENT}|"""[\s\S]*?"""|${DQ}|${SQ}`, 'g'),
+}
+const BRACES = /\{[^{}"\n]*\}/g
+const DOLLAR = /\$\{[^}]*\}/g
+const codeOnly = (raw, stripped, path) => {
+  if (/\.(razor|cshtml)$/i.test(path)) return stripped.replace(/@:[^\n]*/g, m => keeping(m, /@(?:\([^)\n]*\)|[A-Za-z_][\w.]*(?:\([^)\n]*\))?)/g))
+  const lang = langOf(path)
+  return raw.replace(TOKENS[lang], m => {
+    if (m.startsWith('/') || m.startsWith('#')) return space(m)
+    if (lang === 'cs' && /^@?\$/.test(m)) return keeping(m, BRACES)
+    if (lang === 'py' && /^[A-Za-z]*[fF][A-Za-z]*["']/.test(m)) return keeping(m, BRACES)
+    if (lang === 'ts' && m.startsWith('`')) return keeping(m, DOLLAR)
+    if (/\.kt$/i.test(path) && m.startsWith('"')) return keeping(m, /\$\{[^}]*\}|\$[A-Za-z_]\w*/g)
+    return space(m)
+  })
+}
+
 const declared = new Map() // Name -> [{slug, path, line, kind}]
 const implementsOf = new Map() // Interface -> Set(slug)
 const texts = new Map()
+const usages = new Map() // Pfad -> Text nur mit Code, für die Suche nach Nutzungen
 const lineAt = (text, offset) => text.slice(0, offset).split('\n').length
 
 const DECL = {
@@ -200,8 +261,10 @@ const baseNames = list => [...list.matchAll(/([A-Z]\w*)(?:<[^>]*>)?/g)].map(m =>
 
 for (const path of sources) {
   const slug = owner.get(path)
-  const text = strip(readText(join(repo, path)), path)
+  const raw = readText(join(repo, path))
+  const text = strip(raw, path)
   texts.set(path, text)
+  usages.set(path, codeOnly(raw, text, path))
   if (!slug) continue
   const lang = langOf(path)
   if (lang === 'cs' && !/\.cs$/i.test(path)) continue
@@ -257,11 +320,12 @@ const addEdge = (from, to, kind, via, proof) => {
 }
 const isCross = (name, slug) => role.get(slug) === 'cross' || CROSS.test(name)
 
-for (const [path, text] of texts) {
+for (const [path, text] of usages) {
   const from = owner.get(path)
   if (!from || ROOT_FILE.test(path) || role.get(from) === 'contract') continue
   const seen = new Set()
-  for (const m of text.matchAll(/\b[A-Za-z_]\w{2,}\b/g)) {
+  // Ein Bezeichner endet nicht vor einem Umlaut: "Papierkorb" in "Papierkorbübersicht" ist keine Nutzung.
+  for (const m of text.matchAll(/(?<![\p{L}\p{N}_])[A-Za-z_]\w{2,}(?![\p{L}\p{N}_])/gu)) {
     const name = m[0]
     if (seen.has(name)) continue
     const decl = unique.get(name)
