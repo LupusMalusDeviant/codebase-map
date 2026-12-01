@@ -3,11 +3,10 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 // Windows makes /w X:\w: compare paths without drive and backslashes
 const norm = (p: unknown) => String(p).split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
 
-const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>, locked: string[] = [], blind: string[] = [], seed: Record<string, unknown> = {}, reads: Record<string, number> = {}) => {
+const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>, locked: string[] = [], blind: string[] = [], reads: Record<string, number> = {}) => {
   mock.clock(on)
   mock.store(on)
-  // seed: what an earlier version left in the state
-  const held = new Map<string, unknown>(Object.entries(seed))
+  const held = new Map<string, unknown>()
   on('state.get', (_$: any, e: any) => ({ value: { value: held.get(e.key), version: writes[e.key] ?? 0 } }))
   on('state.set', (_$: any, e: any) => {
     held.set(e.key, e.value)
@@ -199,7 +198,7 @@ describe('Codebase Map', () => {
       '/w/docs/blueprints/alpha.md': '# Alpha\n',
     }
     const reads: Record<string, number> = {}
-    const held = await boot($, on, files, {}, [], [], {}, reads)
+    const held = await boot($, on, files, {}, [], [], reads)
     expect((held.get('map') as any)?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
     // read once, as the index: not a second time as a feature file
     expect(reads['/w/docs/blueprints/index.md']).toBe(1)
@@ -225,16 +224,24 @@ describe('Codebase Map', () => {
     expect((held.get('map') as any).features.map((f: any) => f.slug)).toEqual(['alpha', 'beta.v2-x_1'])
   })
 
-  test('a map an earlier version stored without its folder is replaced at start', async ($: any, on: any) => {
+  test('a map an earlier version stored without its folder is written again with it', async ($: any, on: any) => {
     const files: Record<string, string> = {
       '/w/Docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
       '/w/Docs/blueprints/alpha.md': '# Alpha\n',
     }
-    const old = { features: [], edges: [], source: 'mermaid', note: null, hasPage: false, confluence: { isOptedIn: false, pageId: null } }
-    const held = await boot($, on, files, {}, [], [], { map: old })
-    const map = held.get('map') as any
-    expect(map.dir).toBe('Docs/blueprints')
-    expect(map.features.map((f: any) => f.slug)).toEqual(['alpha'])
+    const writes: Record<string, number> = {}
+    const held = await boot($, on, files, writes)
+    // the stored map as an earlier version left it: the same in everything, only without the folder
+    const { dir, ...old } = held.get('map') as any
+    expect(dir).toBe('Docs/blueprints')
+    held.set('map', old)
+    const before = writes.map ?? 0
+    await $.tool.call({ tool: 'Bash', command: 'ls' })
+    await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' })
+    // the missing folder alone is a difference: the map is written again, with it
+    expect(writes.map).toBeGreaterThan(before)
+    expect((held.get('map') as any).dir).toBe('Docs/blueprints')
+    expect({ ...(held.get('map') as any), dir: undefined }).toEqual({ ...old, dir: undefined })
   })
 
   test('INDEX.md and a feature file index.md side by side: the feature keeps its files', async ($: any, on: any) => {
