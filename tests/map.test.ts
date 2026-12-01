@@ -3,7 +3,7 @@ import { describe, expect, mock, test } from 'claude-code/testing'
 // Windows makes /w X:\w: compare paths without drive and backslashes
 const norm = (p: unknown) => String(p).split(String.fromCharCode(92)).join('/').replace(/^[A-Za-z]:/, '')
 
-const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>, locked: string[] = [], blind: string[] = []) => {
+const boot = async ($: any, on: any, files: Record<string, string>, writes: Record<string, number>, locked: string[] = [], blind: string[] = [], reads: Record<string, number> = {}) => {
   mock.clock(on)
   mock.store(on)
   const held = new Map<string, unknown>()
@@ -24,7 +24,11 @@ const boot = async ($: any, on: any, files: Record<string, string>, writes: Reco
   // blind: even the question whether it is there fails
   on('fs.exists', (_$: any, e: any) => (blind.includes(norm(e.path)) ? { deny: 'none' } : { value: norm(e.path) in files }))
   // locked: there, but reading is refused
-  on('fs.read', (_$: any, e: any) => (norm(e.path) in files && !locked.includes(norm(e.path)) ? { value: files[norm(e.path)] } : { deny: 'none' }))
+  on('fs.read', (_$: any, e: any) => {
+    // reads: how often each file was asked for
+    reads[norm(e.path)] = (reads[norm(e.path)] ?? 0) + 1
+    return norm(e.path) in files && !locked.includes(norm(e.path)) ? { value: files[norm(e.path)] } : { deny: 'none' }
+  })
   on('fs.write', (_$: any, e: any) => {
     files[norm(e.path)] = e.text
     return { value: undefined }
@@ -172,6 +176,20 @@ describe('Codebase Map', () => {
     const map = held.get('map') as any
     expect(map?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
     expect(map.hasPage).toBe(true)
+    // the edges came from the file beside the INDEX, not from a fallback
+    expect(map.source).toBe('json')
+    // the folder as it was found: a path built from it exists on a file system that tells case apart
+    expect(map.dir).toBe('Docs/blueprints')
+    expect(`/w/${map.dir}/${map.features[0].slug}.md` in files).toBe(true)
+  })
+
+  test('the map names its folder: docs/blueprints in the usual case', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any).dir).toBe('docs/blueprints')
   })
 
   test('an index named "index.md" is found too, and is not taken for a feature', async ($: any, on: any) => {
@@ -179,8 +197,51 @@ describe('Codebase Map', () => {
       '/w/docs/blueprints/index.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
       '/w/docs/blueprints/alpha.md': '# Alpha\n',
     }
-    const held = await boot($, on, files, {})
+    const reads: Record<string, number> = {}
+    const held = await boot($, on, files, {}, [], [], reads)
     expect((held.get('map') as any)?.features?.map((f: any) => f.slug)).toEqual(['alpha'])
+    // read once, as the index: not a second time as a feature file
+    expect(reads['/w/docs/blueprints/index.md']).toBe(1)
+    expect(reads['/w/docs/blueprints/alpha.md']).toBe(1)
+  })
+
+  // A slug is a file name. A path built from the folder and "../../secret" would leave the blueprint folder.
+  test('a row whose link is a path and not a file name is not a feature', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/docs/blueprints/INDEX.md': [
+        '| Feature | What | File |',
+        '|---|---|---|',
+        '| Alpha | first | [alpha.md](./alpha.md) |',
+        '| Out | leaves the folder | [x](./../../secret.md) |',
+        '| Sub | in a subfolder | [y](./sub/y.md) |',
+        '| Dot | starts with a dot | [z](./.hidden.md) |',
+        '| Beta.v2 | dots and dashes inside are fine | [b](./beta.v2-x_1.md) |',
+        '',
+      ].join('\n'),
+      '/w/docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const held = await boot($, on, files, {})
+    expect((held.get('map') as any).features.map((f: any) => f.slug)).toEqual(['alpha', 'beta.v2-x_1'])
+  })
+
+  test('a map an earlier version stored without its folder is written again with it', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/Docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+      '/w/Docs/blueprints/alpha.md': '# Alpha\n',
+    }
+    const writes: Record<string, number> = {}
+    const held = await boot($, on, files, writes)
+    // the stored map as an earlier version left it: the same in everything, only without the folder
+    const { dir, ...old } = held.get('map') as any
+    expect(dir).toBe('Docs/blueprints')
+    held.set('map', old)
+    const before = writes.map ?? 0
+    await $.tool.call({ tool: 'Bash', command: 'ls' })
+    await $.turn.complete({ turnId: 't1', answer: 'ok', durationMs: 1, isAborted: false, reason: 'answer' })
+    // the missing folder alone is a difference: the map is written again, with it
+    expect(writes.map).toBeGreaterThan(before)
+    expect((held.get('map') as any).dir).toBe('Docs/blueprints')
+    expect({ ...(held.get('map') as any), dir: undefined }).toEqual({ ...old, dir: undefined })
   })
 
   test('INDEX.md and a feature file index.md side by side: the feature keeps its files', async ($: any, on: any) => {
@@ -199,6 +260,17 @@ describe('Codebase Map', () => {
     }
     const held = await boot($, on, files, {})
     expect(held.get('map') ?? null).toBe(null)
+  })
+
+  test('… and when one of them is spelled exactly docs/blueprints, that one is the map', async ($: any, on: any) => {
+    const files: Record<string, string> = {
+      '/w/DOCS/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Beta | second | [beta.md](./beta.md) |\n',
+      '/w/docs/blueprints/INDEX.md': '| Feature | What | File |\n|---|---|---|\n| Alpha | first | [alpha.md](./alpha.md) |\n',
+    }
+    const held = await boot($, on, files, {})
+    const map = held.get('map') as any
+    expect(map.features.map((f: any) => f.slug)).toEqual(['alpha'])
+    expect(map.dir).toBe('docs/blueprints')
   })
 
   test('/codebase-map answers with its usage for an unknown argument', async ($: any, on: any) => {
